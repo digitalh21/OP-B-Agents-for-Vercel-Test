@@ -16,7 +16,7 @@ export function PipelineViewSwitch({ initial }: { initial: string }) {
   ];
 
   return (
-    <div className="flex gap-1 border-b bg-white px-3 pt-2 sm:px-4 lg:px-6">
+    <div className="flex gap-1 overflow-x-auto no-scrollbar border-b bg-white px-3 pt-2 sm:px-4 lg:px-6">
       {tabs.map((t) => {
         const active = current === t.key;
         return (
@@ -24,7 +24,7 @@ export function PipelineViewSwitch({ initial }: { initial: string }) {
             key={t.key}
             href={`${pathname}${t.key === "table" ? "?view=table" : ""}`}
             className={cn(
-              "flex items-center gap-1.5 rounded-t-lg px-3 py-2 text-xs font-semibold transition",
+              "flex min-h-[44px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-t-lg px-3 py-2.5 text-sm font-semibold transition",
               active ? "bg-blue-50 text-blue-700" : "text-slate-500 hover:bg-slate-50",
             )}
           >

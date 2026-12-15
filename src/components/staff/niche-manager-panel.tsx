@@ -91,7 +91,17 @@ export function NicheManagerPanel() {
   const totalLeads = allTotal || rows.reduce((s, r) => s + r.total, 0);
 
   return (
-    <div className="space-y-3 p-3 sm:p-4 lg:p-6">
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-bold text-slate-900">Niche Manager</h1>
+          <p className="mt-0.5 text-sm text-slate-500">Niches, colours and agent visibility</p>
+        </div>
+        <Button size="sm" className="gap-1.5 rounded-lg bg-blue-500 px-4 py-2 text-sm font-bold text-white shadow-sm hover:bg-blue-600" onClick={() => setAddOpen(true)}>
+          <Plus className="h-4 w-4" /> Add New Niche
+        </Button>
+      </div>
+
       <div className="grid grid-cols-3 gap-2">
         <Stat label="Niches" value={num(rows.length)} hint="sidebar + dropdowns" />
         <Stat label="Leads covered" value={num(totalLeads)} tone="info" />

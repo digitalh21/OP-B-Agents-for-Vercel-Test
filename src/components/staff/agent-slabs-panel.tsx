@@ -178,7 +178,17 @@ export function AgentSlabsPanel() {
   const customCount = agents.filter((a) => a.tiers.some((t) => t.custom)).length;
 
   return (
-    <div className="space-y-3 p-3 sm:p-4 lg:p-6">
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-bold text-slate-900">Agent Slabs &amp; Quotas</h1>
+          <p className="mt-0.5 text-sm text-slate-500">Performance slabs, daily click quotas and lead limits</p>
+        </div>
+        <Button size="sm" className="gap-1.5 rounded-lg bg-blue-500 px-4 py-2 text-sm font-bold text-white shadow-sm hover:bg-blue-600" onClick={() => void openAssign()}>
+          <UserPlus className="h-4 w-4" /> Assign / Add Agent Slab &amp; Quota
+        </Button>
+      </div>
+
       <div className="grid grid-cols-2 gap-2 lg:grid-cols-4">
         <Stat label="Agents" value={num(agents.length)} hint="rate cards configured" />
         <Stat label="Custom rate cards" value={num(customCount)} tone="warn" hint="override the global slabs" />

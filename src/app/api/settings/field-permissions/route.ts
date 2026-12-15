@@ -84,7 +84,7 @@ export async function PATCH(request: Request) {
 
       // ADMIN always retains access to locked fields (pipeline status, business name)
       const field = LEAD_FIELDS.find((f) => f.key === fieldKey);
-      if (field?.adminLocked && role === "ADMIN" && mode === "HIDDEN") {
+      if (field?.adminLocked && (role === "ADMIN" || role === "SUPER_ADMIN") && mode === "HIDDEN") {
         return fail(`${field.label} cannot be hidden from ADMIN (pipeline integrity)`, 409);
       }
 

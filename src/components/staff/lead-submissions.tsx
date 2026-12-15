@@ -104,6 +104,7 @@ export function LeadSubmissions() {
   const [notes, setNotes] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState("");
   const [tab, setTab] = useState<QueueKey>("corrections");
+  const [loading, setLoading] = useState(true);
   const counts = useRequestCounts();
 
   /** Deep link support: /lead-submissions?tab=leadErrors (used by the old /lead-errors route). */
@@ -113,8 +114,13 @@ export function LeadSubmissions() {
   }, []);
 
   const load = useCallback(async () => {
-    const res = await fetch("/api/approvals?scope=ALL", { cache: "no-store" });
-    if (res.ok) setData((await res.json()) as Payload);
+    setLoading(true);
+    try {
+      const res = await fetch("/api/approvals?scope=ALL", { cache: "no-store" });
+      if (res.ok) setData((await res.json()) as Payload);
+    } finally {
+      setLoading(false);
+    }
   }, []);
 
   useEffect(() => {
@@ -228,12 +234,16 @@ export function LeadSubmissions() {
 
   return (
     <div className="space-y-3 p-3 lg:p-6">
-      <QueueProgressHeader title="Lead Submissions" pending={pendingTotal} completed={Math.max(0, grandTotal - pendingTotal)} total={grandTotal} accent="bg-indigo-500" />
+      <QueueProgressHeader title="Lead Submissions" pending={pendingTotal} completed={Math.max(0, grandTotal - pendingTotal)} total={grandTotal} accent="bg-indigo-500" pill />
 
-      <QueueTabs tabs={LEAD_SUBMISSION_TABS} active={tab} onChange={setTab} counts={queueCounts} />
+      <QueueTabs tabs={LEAD_SUBMISSION_TABS} active={tab} onChange={setTab} counts={queueCounts} layout="equal" />
+
+      {loading && !data ? (
+        <p className="py-10 text-center text-sm text-muted-foreground">Loading requests...</p>
+      ) : null}
 
       {/* ================= CORRECTIONS (amber) ================= */}
-      {tab === "corrections" ? (
+      {data && tab === "corrections" ? (
         <section aria-label="Corrections">
           <QueueSummaryBar queue="corrections" s={sum?.corrections} />
           <div className="space-y-2">
@@ -282,7 +292,7 @@ export function LeadSubmissions() {
       ) : null}
 
       {/* ================= LEAD REQUESTS (blue) ================= */}
-      {tab === "leadRequests" ? (
+      {data && tab === "leadRequests" ? (
         <section aria-label="Lead Requests">
           <QueueSummaryBar queue="leadRequests" s={sum?.leadRequests} />
           <div className="space-y-2">
@@ -318,7 +328,7 @@ export function LeadSubmissions() {
       ) : null}
 
       {/* ================= REPLACE LEADS (purple) ================= */}
-      {tab === "replaces" ? (
+      {data && tab === "replaces" ? (
         <section aria-label="Replace Leads">
           <QueueSummaryBar queue="replaces" s={sum?.replaces} />
           <div className="space-y-2">
@@ -368,7 +378,7 @@ export function LeadSubmissions() {
       ) : null}
 
       {/* ================= HISTORY ACCESS (teal) ================= */}
-      {tab === "historyAccess" ? (
+      {data && tab === "historyAccess" ? (
         <section aria-label="History Access">
           <QueueSummaryBar queue="historyAccess" s={sum?.historyAccess} />
           <div className="space-y-2">
@@ -408,10 +418,10 @@ export function LeadSubmissions() {
       ) : null}
 
       {/* ================= LEAD ERROR SUBMISSIONS (rose) ================= */}
-      {tab === "leadErrors" ? <LeadErrorsPanel embedded /> : null}
+      {data && tab === "leadErrors" ? <LeadErrorsPanel embedded /> : null}
 
       {/* ================= SUPPORT AND REQUEST (indigo) ================= */}
-      {tab === "support" ? <TicketDesk isStaff embedded /> : null}
+      {data && tab === "support" ? <TicketDesk isStaff embedded /> : null}
 
       {tab !== "leadErrors" && tab !== "support" ? (
         <Button variant="outline" className="w-full" onClick={() => void refresh()}>

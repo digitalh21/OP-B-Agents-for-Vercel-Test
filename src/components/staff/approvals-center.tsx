@@ -165,7 +165,7 @@ export function ApprovalsCenter() {
         <Stat label="Payouts awaiting" value={inr(data?.pendingPayout?.total ?? 0)} tone="info" />
       </div>
 
-      <QueueTabs tabs={APPROVAL_TABS} active={tab} onChange={setTab} counts={queueCounts} />
+      <QueueTabs tabs={APPROVAL_TABS} active={tab} onChange={setTab} counts={queueCounts} alwaysShowBadge />
 
       {/* ================= DEALS (emerald) ================= */}
       {tab === "deals" ? (
@@ -178,8 +178,8 @@ export function ApprovalsCenter() {
                 key={sc}
                 onClick={() => setDealScope(sc)}
                 className={cn(
-                  "flex-1 rounded-full border px-3 py-2 text-xs font-semibold transition sm:flex-none",
-                  dealScope === sc ? "border-emerald-500 bg-emerald-50 text-emerald-700" : "border-slate-200 bg-white text-slate-600",
+                  "rounded-full border px-3.5 py-1.5 text-xs font-semibold shadow-sm transition",
+                  dealScope === sc ? "border-emerald-500 bg-white text-emerald-700" : "border-slate-200 bg-white text-slate-600 hover:border-slate-300",
                 )}
               >
                 {sc === "APPROVED" ? "Approved" : sc === "REJECTED" ? "Rejected" : "Pending"}
@@ -187,7 +187,7 @@ export function ApprovalsCenter() {
             ))}
           </div>
           <div className="space-y-2">
-            {(data?.deals ?? []).length === 0 ? <EmptyState title="No deal submissions" hint="Agents submit payment screenshots with status 'Payment Approval Pending'." icon="🧾" /> : null}
+            {(data?.deals ?? []).length === 0 ? <EmptyState title="No deal submissions" hint="Agents submit payment screenshots with status 'Payment Approval Pending'." icon={<CheckCircle2 className="h-8 w-8 text-emerald-500" />} /> : null}
             {(data?.deals ?? []).map((d) => (
               <div key={d.id} className="rounded-xl border bg-white p-3">
                 <div className="flex flex-wrap items-start justify-between gap-2">
@@ -294,7 +294,7 @@ export function ApprovalsCenter() {
         <section aria-label="Payouts">
           <QueueSummaryBar queue="payouts" s={sum?.payouts} />
           <div className="space-y-2">
-            {(data?.withdrawals ?? []).length === 0 ? <EmptyState title="No payout requests" hint="Agents request wallet withdrawals from their earnings page." icon="🏦" /> : null}
+            {(data?.withdrawals ?? []).length === 0 ? <EmptyState title="No payout requests" hint="Agents request wallet withdrawals from their earnings page." icon={<HandCoins className="h-8 w-8 text-fuchsia-500" />} /> : null}
             {(data?.withdrawals ?? []).map((w) => (
               <div key={w.id} className="rounded-xl border bg-white p-3">
                 <div className="flex flex-wrap items-start justify-between gap-2">

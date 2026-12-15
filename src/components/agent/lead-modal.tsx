@@ -17,7 +17,6 @@ import {
   Repeat,
   Send,
   Star,
-  Unlock,
   Users,
   X,
   XCircle,
@@ -49,7 +48,6 @@ export type LeadDetail = {
   canDial?: boolean;
   dialTarget?: string | null;
   fieldPolicy?: Record<string, string>;
-  locked: boolean;
   submitted: boolean;
   history: {
     allowed: boolean;
@@ -213,10 +211,6 @@ export function LeadModal({
   }
 
   async function startCall() {
-    if (detail?.locked) {
-      toast.error("Prospect details are locked until Admin/Manager approves access.");
-      return;
-    }
     try {
       const json = await post({ action: "call-start" });
       setLogId(Number(json.logId));
@@ -248,7 +242,7 @@ export function LeadModal({
         whatsappTemplateId: templateId || undefined,
         proofUrl,
       });
-      toast.success("Report submitted & locked");
+      toast.success("Report submitted");
       setCallActive(false);
       await load();
       onChanged();
@@ -277,7 +271,7 @@ export function LeadModal({
   }
 
   const whatsappSentRef = useRef(false);
-  const locked = detail?.locked ?? true;
+  const locked = false;
   const alreadySubmitted = detail?.submitted ?? false;
 
   if (!detail) {
@@ -335,11 +329,6 @@ export function LeadModal({
             >
               <X className="h-5 w-5" />
             </button>
-            {locked ? (
-              <p className="mt-2 flex items-center gap-1 rounded-lg bg-amber-50 px-2 py-1 text-[11px] font-medium text-amber-700">
-                <Lock className="h-3 w-3" /> Prospect details locked — Admin/Manager approval required
-              </p>
-            ) : null}
           </div>
 
           <div className="space-y-3 p-3 pb-32 sm:space-y-4 sm:p-4">
@@ -386,7 +375,7 @@ export function LeadModal({
               ) : null}
 
               <div className="mt-2 grid grid-cols-2 gap-2 text-xs">
-                <Info label="Contact" value={locked ? "••••••" : detail.lead.contactName ?? "—"} />
+                <Info label="Contact" value={detail.lead.contactName ?? "—"} />
                 <Info label="Assigned" value={timeAgo(detail.lead.assignedAt as string | null)} />
               </div>
 
@@ -436,19 +425,6 @@ export function LeadModal({
                   <Copy className="h-4 w-4" /> Copy number
                 </Button>
               </div>
-              {locked ? (
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  className="mt-2 w-full"
-                  onClick={async () => {
-                    await post({ action: "unlock-request" });
-                    toast.success("Unlock request sent to Admin");
-                  }}
-                >
-                  <Unlock className="h-4 w-4" /> Request detail access
-                </Button>
-              ) : null}
             </section>
 
             {/* audit history from previous agents (anonymous) */}
@@ -680,7 +656,7 @@ export function LeadModal({
               {alreadySubmitted ? (
                 <div className="mt-2 space-y-2">
                   <div className="rounded-lg bg-emerald-50 p-3 text-xs text-emerald-800">
-                    <p className="font-semibold">Report submitted &amp; locked 🔒</p>
+                    <p className="font-semibold">Report submitted</p>
                     <p className="mt-1">This form is now read-only. Made a mistake? Raise a correction request below.</p>
                   </div>
                   {detail.lastRejection ? (
@@ -1033,12 +1009,12 @@ export function LeadModal({
         </div>
       </Sheet>
 
-      {/* I lost my efforts -> Lost / Returned to Pool */}
+      {/* I lost my efforts -> Lost Lead */}
       <Sheet
         open={lostOpen}
         onOpenChange={setLostOpen}
-        title="Remove Lead — I Lost My Efforts"
-        description="The lead leaves your queue and moves to the “Lost / Returned to Pool” stage for management review."
+        title="Remove Lead — Mark as Lost Lead"
+        description="The lead leaves your queue and is automatically routed to the “Lost Leads” tab inside Research and Assign to SYS."
         footer={
           <div className="flex gap-2">
             <Button variant="ghost" className="flex-1" onClick={() => setLostOpen(false)}>
@@ -1052,7 +1028,7 @@ export function LeadModal({
                 setBusy(true);
                 try {
                   await post({ action: "lost-lead", reason: lostReason.trim() });
-                  toast.success("Lead returned to the pool");
+                  toast.success("Marked as Lost Lead and routed to Research → Lost Leads tab");
                   setLostOpen(false);
                   setLostReason("");
                   onClose();
@@ -1064,7 +1040,7 @@ export function LeadModal({
                 }
               }}
             >
-              <Undo2 className="h-4 w-4" /> Return lead to pool
+              <Undo2 className="h-4 w-4" /> Mark as Lost Lead
             </Button>
           </div>
         }
@@ -1196,7 +1172,7 @@ export function LeadModal({
         open={correctionOpen}
         onOpenChange={setCorrectionOpen}
         title="Request status correction"
-        description="Goes to Admin / HR for review — your report stays locked until then"
+        description="Goes to Admin / HR for review"
       >
         <div className="space-y-2">
           <Label>What went wrong?</Label>
@@ -1239,6 +1215,8 @@ function Info({ label, value }: { label: string; value: string }) {
 
 function statusChip(status: string) {
   switch (status) {
+    case "PENDING":
+      return "bg-cyan-50 text-cyan-700 border-cyan-200";
     case "IN_PROGRESS":
       return "bg-blue-50 text-blue-700 border-blue-200";
     case "CALLBACK":

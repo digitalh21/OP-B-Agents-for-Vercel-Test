@@ -411,3 +411,22 @@ svg {
 [data-quota-locked="true"] body {
   cursor: not-allowed;
 }
+
+/* Mobile browsers: keep form text at 16px on small screens so iOS/Android
+   do not auto-zoom on focus (inputs can stay compact from sm: up). */
+@media (max-width: 639.98px) {
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+  select,
+  textarea {
+    font-size: 16px !important;
+  }
+}
+
+/* Touch devices: slightly larger checkboxes/radios for thumbs. */
+@media (pointer: coarse) {
+  input[type="checkbox"],
+  input[type="radio"] {
+    width: 18px;
+    height: 18px;
+  }
+}

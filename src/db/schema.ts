@@ -180,12 +180,17 @@ export const leads = pgTable(
     website: text("website"),
     address: text("address"),
     city: text("city"),
-    rating: numeric("rating", { precision: 2, scale: 1 }).default("0"),
+    rating: numeric("rating", { precision: 3, scale: 2 }).default("0"),
     reviewsCount: integer("reviews_count").notNull().default(0),
     competitorName: text("competitor_name"),
     competitorReviews: integer("competitor_reviews").notNull().default(0),
     // NEW | IN_PROGRESS | CALLBACK | PAYMENT_APPROVAL | REJECTED | CLOSED | ARCHIVED
     status: text("status").notNull().default("NEW"),
+    pipelineStatus: text("pipeline_status"),
+    poolStatus: text("pool_status").default("open"),
+    researchStatus: text("research_status"),
+    returnedFromPipelineAt: timestamp("returned_from_pipeline_at", { withTimezone: true }),
+    returnedBy: text("returned_by"),
     assignedAgentId: uuid("assigned_agent_id"),
     assignedAt: timestamp("assigned_at", { withTimezone: true }),
     lastTouchedAt: timestamp("last_touched_at", { withTimezone: true }),
@@ -389,9 +394,35 @@ export const leadHistory = pgTable(
     // mirrored columns owned by companion tooling on this Supabase project
     changeType: text("change_type").notNull().default("FIELD_UPDATE"),
     note: text("note"),
+    /* ---- structured assignment / status tracking (Management-only timeline) ---- */
+    assignedTo: uuid("assigned_to"),
+    assignedBy: uuid("assigned_by"),
+    assignedAt: timestamp("assigned_at", { withTimezone: true }),
+    oldStatus: text("old_status"),
+    newStatus: text("new_status"),
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   },
   (t) => [index("lead_history_lead_idx").on(t.leadId), index("lead_history_actor_idx").on(t.changedBy)],
+);
+
+/** One row per Automation / Cron execution (full job or a single rule). */
+export const cronExecutionLogs = pgTable(
+  "cron_execution_logs",
+  {
+    id: serial("id").primaryKey(),
+    /** FULL | RULE | SCHEDULED */
+    runType: text("run_type").notNull().default("FULL"),
+    /** rule keys that ran, e.g. ["assignReadyToAssign","closeStaleDialers"] */
+    rulesRan: jsonb("rules_ran").notNull().default([]),
+    totalProcessed: integer("total_processed").notNull().default(0),
+    /** per-rule counts + Agent Allocation Breakdown */
+    breakdown: jsonb("breakdown").notNull().default({}),
+    triggeredBy: uuid("triggered_by"),
+    triggeredByName: text("triggered_by_name"),
+    triggeredByRole: text("triggered_by_role"),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [index("idx_cron_execution_created").on(t.createdAt)],
 );
 
 export type LeadHistoryEntry = typeof leadHistory.$inferSelect;
@@ -1115,8 +1146,13 @@ export const crmLeads = pgTable(
     /** Auto-synced mirror of lead_status (spec: leads.pipeline_status). */
     pipelineStatus: text("pipeline_status"),
     poolStatus: text("pool_status").default("open"),
+    researchStatus: text("research_status").default("FRESH"),
+    returnedFromPipelineAt: timestamp("returned_from_pipeline_at", { withTimezone: true }),
+    returnedBy: text("returned_by"),
     leadCloseAmount: numeric("lead_close_amount", { precision: 12, scale: 2 }),
     assignedAgentId: text("assigned_agent_id"),
+    /** exact assignment timestamp, mirrored from pipeline_leads.assigned_at */
+    assignedAt: timestamp("assigned_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow(),
   },
   (t) => [
@@ -1256,8 +1292,11 @@ export const researchLeads = pgTable(
     assignedAgentId: text("assigned_agent_id"),
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow(),
     /* ---- staging-only metadata ---- */
-    /** PENDING | RESEARCHED | RETURN_TO_RESEARCH_AND_ASSIGN_TO_SYS | SENT */
-    researchStatus: text("research_status").notNull().default("PENDING"),
+    /** FRESH | PENDING | RESEARCHED | RETURNED | RETURN_TO_RESEARCH_AND_ASSIGN_TO_SYS | VERIFIED | SENT */
+    researchStatus: text("research_status").notNull().default("FRESH"),
+    poolStatus: text("pool_status").default("pool"),
+    returnedFromPipelineAt: timestamp("returned_from_pipeline_at", { withTimezone: true }),
+    returnedBy: text("returned_by"),
     researchNotes: text("research_notes"),
     /** MANUAL | CSV | FIND_LEAD */
     source: text("source").notNull().default("MANUAL"),

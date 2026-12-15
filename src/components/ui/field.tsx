@@ -92,7 +92,7 @@ export function EmptyState({ title, hint, icon }: { title: string; hint?: string
   return (
     <div className="flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed p-6 text-center sm:p-8">
       <div className="text-2xl">{icon ?? "📭"}</div>
-      <p className="text-sm font-medium">{title}</p>
+      <p className="text-sm font-semibold">{title}</p>
       {hint ? <p className="max-w-xs text-xs text-muted-foreground">{hint}</p> : null}
     </div>
   );

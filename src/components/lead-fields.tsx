@@ -22,11 +22,8 @@ export function FieldValue({ field, className }: { field: PolicyField; className
   const raw = field.value === null || field.value === undefined || field.value === "" ? null : String(field.value);
 
   if (field.hidden) {
-    return (
-      <span className={cn("inline-flex items-center gap-1 rounded-md bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-500", className)}>
-        <EyeOff className="h-3 w-3" /> Hidden by admin
-      </span>
-    );
+    // Strict Role Field Visibility Matrix: hidden fields are omitted entirely.
+    return null;
   }
   if (!raw) return <span className={cn("text-muted-foreground", className)}>—</span>;
 

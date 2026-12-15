@@ -109,6 +109,47 @@ EXCEPTION WHEN OTHERS THEN
   RETURN NEW;
 END;
 $fn$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION leads_assignment_reset() RETURNS trigger AS $fn$
+BEGIN
+  IF NEW.assigned_agent_id IS NOT NULL
+     AND (TG_OP = 'INSERT' OR OLD.assigned_agent_id IS DISTINCT FROM NEW.assigned_agent_id) THEN
+    NEW.pipeline_status := 'New';
+    NEW.lead_status := 'New';
+    NEW.call_status := 'New';
+    NEW.pool_status := 'assigned';
+  ELSIF NEW.assigned_agent_id IS NULL AND (TG_OP = 'INSERT' OR OLD.assigned_agent_id IS NOT NULL) THEN
+    IF COALESCE(to_jsonb(NEW)->>'research_status', '') NOT IN ('RETURNED', 'RETURN_TO_RESEARCH_AND_ASSIGN_TO_SYS')
+       AND COALESCE(NEW.pool_status, '') <> 'RETURNED_TO_RESEARCH' THEN
+      NEW.pool_status := 'open';
+    END IF;
+  END IF;
+  RETURN NEW;
+EXCEPTION WHEN OTHERS THEN
+  RETURN NEW;
+END;
+$fn$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION sync_lead_stage_aliases() RETURNS trigger AS $fn$
+BEGIN
+  IF COALESCE(to_jsonb(NEW)->>'research_status', '') IN ('RETURNED', 'RETURN_TO_RESEARCH_AND_ASSIGN_TO_SYS')
+     OR COALESCE(NEW.pool_status, '') = 'RETURNED_TO_RESEARCH' THEN
+    NEW.lead_status := COALESCE(NEW.lead_status, 'RETURNED');
+    RETURN NEW;
+  END IF;
+  IF TG_OP = 'UPDATE'
+     AND NEW.pipeline_status IS NOT NULL
+     AND NEW.pipeline_status IS DISTINCT FROM OLD.pipeline_status
+     AND NEW.lead_status IS NOT DISTINCT FROM OLD.lead_status THEN
+    NEW.lead_status := NEW.pipeline_status;
+  ELSE
+    NEW.pipeline_status := COALESCE(NEW.lead_status, 'New');
+  END IF;
+  RETURN NEW;
+EXCEPTION WHEN OTHERS THEN
+  RETURN NEW;
+END;
+$fn$ LANGUAGE plpgsql;
 `),
       );
 
@@ -181,10 +222,15 @@ $pipeline_trg$;
             RETURN NEW;
           END;
           $fn$ LANGUAGE plpgsql;
-          DROP TRIGGER IF EXISTS ticket_messages_alias_sync ON "ticket_messages";
-          CREATE TRIGGER ticket_messages_alias_sync
-            BEFORE INSERT OR UPDATE ON "ticket_messages"
-            FOR EACH ROW EXECUTE FUNCTION sync_ticket_message_aliases();
+          DO $tmsg_trg$
+          BEGIN
+            IF to_regclass('public.ticket_messages') IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'ticket_messages_alias_sync' AND NOT tgisinternal) THEN
+              CREATE TRIGGER ticket_messages_alias_sync
+                BEFORE INSERT OR UPDATE ON "ticket_messages"
+                FOR EACH ROW EXECUTE FUNCTION sync_ticket_message_aliases();
+            END IF;
+          END $tmsg_trg$;
         `),
       );
     })().catch((error) => {

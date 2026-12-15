@@ -1,14 +1,17 @@
 import { and, eq } from "drizzle-orm";
 import { db } from "@/db";
-import { crmLeads, users, profileActivityLogs } from "@/db/schema";
+import { crmLeads, leads as pipelineLeads, users } from "@/db/schema";
 import { audit, fail, handleError, ok } from "@/lib/api";
 import { requireUser } from "@/lib/auth";
 import { consumeQuota } from "@/lib/activity-tracking";
+import { fieldRoleForUser, getFieldPolicy, modeFor } from "@/lib/field-visibility";
 import { recordLeadHistory } from "@/lib/lead-history";
+import { isLostLeadLabel } from "@/lib/lead-sheet";
 import { canEditLeadsheetField, isValidCallStatus, isValidPipelineStatus } from "@/lib/leadsheet-edit";
-import { logAdminAudit } from "@/lib/activity-log";
+import { routeLeadsToLostTab, safeSetCrmPipelineStatus } from "@/lib/research-leads";
+import { logAdminAudit, logProfileActivity as logProfileActivityTurso } from "@/lib/activity-log";
 
-/** Mirrors the audit event into profile_activity_logs as the spec requires. */
+/** Mirrors the audit event into the profile activity log — directly to Turso. */
 async function logProfileActivity(entry: {
   actor: { id: string; role: string; name?: string | null };
   action: string;
@@ -17,22 +20,16 @@ async function logProfileActivity(entry: {
   oldValue?: string | null;
   newValue?: string | null;
 }) {
-  try {
-    await db.insert(profileActivityLogs).values({
-      userId: entry.actor.id,
-      actorId: entry.actor.id,
-      actorName: entry.actor.name ?? null,
-      actorRole: entry.actor.role,
-      action: entry.action,
-      section: "leadsheet",
-      field: "status",
-      oldValue: entry.oldValue ?? null,
-      newValue: entry.newValue ?? null,
-      note: `${entry.detail} (lead #${entry.leadId})`,
-    });
-  } catch (e) {
-    console.error("[my-leads] profile_activity_logs write failed", e instanceof Error ? e.message : e);
-  }
+  await logProfileActivityTurso({
+    userId: entry.actor.id,
+    actor: { id: entry.actor.id, role: entry.actor.role, name: entry.actor.name ?? "" },
+    action: entry.action,
+    section: "leadsheet",
+    field: "status",
+    oldValue: entry.oldValue ?? null,
+    newValue: entry.newValue ?? null,
+    note: `${entry.detail} (lead #${entry.leadId})`,
+  });
 }
 
 export const dynamic = "force-dynamic";
@@ -63,6 +60,10 @@ export async function POST(request: Request, ctx: { params: Promise<{ id: string
       .limit(1);
     if (!lead) return fail("Lead not found", 404);
 
+    const revealPolicy = await getFieldPolicy();
+    const revealRole = await fieldRoleForUser(user);
+    const hiddenForRole = (k: string) => modeFor(revealPolicy, k, revealRole) === "HIDDEN";
+
     let quota = null;
     if (isAgent) {
       const res = await consumeQuota(user.id, [{ type: "LEAD_OPEN", target: `lead:${id}`, path: "/lead-sheet" }]);
@@ -74,8 +75,8 @@ export async function POST(request: Request, ctx: { params: Promise<{ id: string
 
     return ok({
       id: lead.id,
-      mobile_no: lead.mobileNo,
-      gmap_link: lead.gmapLink,
+      ...(!hiddenForRole("phone") ? { mobile_no: lead.mobileNo } : {}),
+      ...(!hiddenForRole("gmap_link") ? { gmap_link: lead.gmapLink } : {}),
       lead_close_amount: lead.leadCloseAmount,
       quota,
     });
@@ -111,7 +112,7 @@ export async function PATCH(request: Request, ctx: { params: Promise<{ id: strin
     const isPreset = isValidCallStatus(next);
 
     const [lead] = await db
-      .select({ id: crmLeads.id, callStatus: crmLeads.callStatus, title: crmLeads.title })
+      .select({ id: crmLeads.id, leadCode: crmLeads.leadCode, callStatus: crmLeads.callStatus, title: crmLeads.title })
       .from(crmLeads)
       .where(isAgent ? and(eq(crmLeads.id, id), eq(crmLeads.assignedAgentId, user.id)) : eq(crmLeads.id, id))
       .limit(1);
@@ -121,14 +122,27 @@ export async function PATCH(request: Request, ctx: { params: Promise<{ id: strin
     const prevValue = lead.callStatus ?? null;
     if (prevValue === next) return ok({ id: lead.id, callStatus: next, unchanged: true });
 
-    const returnedToPool = next === "Lost / Returned to Pool";
-    const callUpdates: Partial<typeof crmLeads.$inferInsert> = { callStatus: next };
-    if (returnedToPool) {
-      callUpdates.assignedAgentId = null;
-      callUpdates.poolStatus = "open";
+    const markedLost = isLostLeadLabel(next);
+    const canonicalNext = markedLost ? "Lost Lead" : next;
+    if (markedLost) {
+      await routeLeadsToLostTab({
+        crmIds: [id],
+        leadCodes: [lead.leadCode],
+        actorId: user.id,
+        actorLabel: `${user.name ?? "User"} (${user.role})`,
+        reason: `Call status set to Lost Lead from Lead Sheet`,
+      });
+    } else {
+      await db.update(crmLeads).set({ callStatus: canonicalNext }).where(eq(crmLeads.id, id));
+      if (canonicalNext.toLowerCase() === "pending") {
+        await db
+          .update(pipelineLeads)
+          .set({ status: "PENDING", callStatus: "Pending", leadStatus: "Pending", pipelineStatus: "Pending", updatedAt: new Date() })
+          .where(eq(pipelineLeads.leadCode, lead.leadCode));
+      }
     }
-    await db.update(crmLeads).set(callUpdates).where(eq(crmLeads.id, id));
-    const callDetail = `${lead.title ?? "Lead"}: ${prevValue ?? "—"} → ${next}${returnedToPool ? " (returned to pool)" : ""}`;
+    const callDetail = `${lead.title ?? "Lead"}: ${prevValue ?? "—"} → ${canonicalNext}${markedLost ? " (routed to Research → Lost Leads tab)" : ""}`;
+    const returnedToPool = markedLost;
     await audit({
       actorId: user.id,
       actorRole: user.role,
@@ -159,7 +173,7 @@ export async function PATCH(request: Request, ctx: { params: Promise<{ id: strin
         : "";
       const isPreset = isValidPipelineStatus(next);
       const [row] = await db
-        .select({ id: crmLeads.id, leadStatus: crmLeads.leadStatus, title: crmLeads.title, assignedAgentId: crmLeads.assignedAgentId, poolStatus: crmLeads.poolStatus })
+        .select({ id: crmLeads.id, leadCode: crmLeads.leadCode, leadStatus: crmLeads.leadStatus, title: crmLeads.title, assignedAgentId: crmLeads.assignedAgentId, poolStatus: crmLeads.poolStatus })
         .from(crmLeads)
         .where(isAgent ? and(eq(crmLeads.id, id), eq(crmLeads.assignedAgentId, user.id)) : eq(crmLeads.id, id))
         .limit(1);
@@ -167,15 +181,34 @@ export async function PATCH(request: Request, ctx: { params: Promise<{ id: strin
       if (!isPreset && row.leadStatus !== next) return fail("Unknown pipeline status", 422);
       if (row.leadStatus === next) return ok({ id: row.id, pipelineStatus: next, unchanged: true });
 
-      const returnedToPool = next === "Pool";
-      const updates: Partial<typeof crmLeads.$inferInsert> = { leadStatus: next, pipelineStatus: next };
-      if (returnedToPool) {
-        updates.assignedAgentId = null;
-        updates.poolStatus = "open";
-      }
+      const markedLost = isLostLeadLabel(next);
+      const canonicalNext = markedLost ? "Lost Lead" : next;
+      const returnedToPool = canonicalNext === "Pool" || markedLost;
 
-      await db.update(crmLeads).set(updates).where(eq(crmLeads.id, id));
-      const detail = `${row.title ?? "Lead"}: ${row.leadStatus ?? "—"} → ${next}${returnedToPool ? " (returned to pool)" : ""}`;
+      if (markedLost) {
+        await routeLeadsToLostTab({
+          crmIds: [id],
+          leadCodes: [row.leadCode],
+          actorId: user.id,
+          actorLabel: `${user.name ?? "User"} (${user.role})`,
+          reason: `Pipeline status set to Lost Lead from Lead Sheet`,
+        });
+      } else {
+        const updates: Partial<typeof crmLeads.$inferInsert> = { leadStatus: canonicalNext };
+        if (canonicalNext === "Pool") {
+          updates.assignedAgentId = null;
+          updates.poolStatus = "open";
+        }
+        await db.update(crmLeads).set(updates).where(eq(crmLeads.id, id));
+        await safeSetCrmPipelineStatus({ id }, canonicalNext);
+        if (canonicalNext.toLowerCase() === "pending") {
+          await db
+            .update(pipelineLeads)
+            .set({ status: "PENDING", leadStatus: "Pending", pipelineStatus: "Pending", callStatus: "Pending", updatedAt: new Date() })
+            .where(eq(pipelineLeads.leadCode, row.leadCode));
+        }
+      }
+      const detail = `${row.title ?? "Lead"}: ${row.leadStatus ?? "—"} → ${canonicalNext}${markedLost ? " (routed to Research → Lost Leads tab)" : returnedToPool ? " (returned to pool)" : ""}`;
       await audit({
         actorId: user.id,
         actorRole: user.role,
@@ -196,7 +229,7 @@ export async function PATCH(request: Request, ctx: { params: Promise<{ id: strin
       await recordLeadHistory({
         leadId: id,
         actor: { id: user.id, role: user.role, name: user.name ?? null },
-        changes: [{ field: "lead_status", oldValue: row.leadStatus ?? "", newValue: next }],
+        changes: [{ field: "lead_status", oldValue: row.leadStatus ?? "", newValue: next, changeType: "STATUS_CHANGE", oldStatus: row.leadStatus ?? null, newStatus: canonicalNext }],
       });
       await logProfileActivity({
         actor: { id: user.id, role: user.role, name: user.name ?? null },
@@ -222,7 +255,7 @@ export async function PATCH(request: Request, ctx: { params: Promise<{ id: strin
       if (u.isActive === false) return fail("That account is disabled", 422);
     }
     const [row] = await db
-      .select({ id: crmLeads.id, title: crmLeads.title, assignedAgentId: crmLeads.assignedAgentId })
+      .select({ id: crmLeads.id, leadCode: crmLeads.leadCode, title: crmLeads.title, assignedAgentId: crmLeads.assignedAgentId })
       .from(crmLeads)
       .where(eq(crmLeads.id, id))
       .limit(1);
@@ -232,14 +265,31 @@ export async function PATCH(request: Request, ctx: { params: Promise<{ id: strin
     // Spec: any assignment (re)sets statuses to New + pool_status=assigned, in one write.
     // The leads_assign_status_sync trigger also enforces this for ALL other paths.
     // Spec: assignment (any non-null agent) → statuses New + pool_status 'assigned'; unassign → Pool.
+    const assignedAtNow = new Date();
     const updates: Partial<typeof crmLeads.$inferInsert> = {
       assignedAgentId: agentId,
+      assignedAt: agentId ? assignedAtNow : null,
       poolStatus: agentId ? "assigned" : "open",
       leadStatus: agentId ? "New" : "Pool",
-      pipelineStatus: agentId ? "New" : "Pool",
       callStatus: agentId ? "New" : "Pool",
     };
     await db.update(crmLeads).set(updates).where(eq(crmLeads.id, id));
+    await safeSetCrmPipelineStatus({ id }, agentId ? "New" : "Pool");
+    await db
+      .update(pipelineLeads)
+      .set({
+        assignedAgentId: agentId,
+        assignedAt: agentId ? assignedAtNow : null,
+        status: agentId ? "NEW" : undefined,
+        leadStatus: agentId ? "New" : "Pool",
+        pipelineStatus: agentId ? "New" : "Pool",
+        callStatus: agentId ? "New" : "Pool",
+        researchStatus: agentId ? "SENT" : undefined,
+        poolStatus: agentId ? "assigned" : "open",
+        archivedForAgent: agentId ? false : undefined,
+        updatedAt: assignedAtNow,
+      })
+      .where(eq(pipelineLeads.leadCode, row.leadCode));
     const detail = `${row.title ?? "Lead"}: assigned → ${agentId ?? "Pool"}`;
     await audit({
       actorId: user.id,
@@ -269,9 +319,19 @@ export async function PATCH(request: Request, ctx: { params: Promise<{ id: strin
     await recordLeadHistory({
       leadId: id,
       actor: { id: user.id, role: user.role, name: user.name ?? null },
-      changes: [{ field: "assigned_agent_id", oldValue: row.assignedAgentId ?? "", newValue: agentId ?? "" }],
+      changes: [
+        {
+          field: "assigned_to",
+          oldValue: row.assignedAgentId ?? "",
+          newValue: agentId ?? "",
+          changeType: "ASSIGNMENT",
+          assignedTo: agentId,
+          assignedBy: user.id,
+          assignedAt: assignedAtNow,
+        },
+      ],
     });
-    return ok({ id: row.id, assignedAgentId: agentId, poolStatus: agentId ? "assigned" : "open" });
+    return ok({ id: row.id, assignedAgentId: agentId, assignedAt: agentId ? assignedAtNow.toISOString() : null, poolStatus: agentId ? "assigned" : "open" });
   } catch (error) {
     return handleError(error);
   }

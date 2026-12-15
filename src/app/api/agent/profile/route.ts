@@ -7,6 +7,8 @@ import { activityHistory, activityToday, activityTotals } from "@/lib/activity";
 import { resolveAgentCommission, getDailyQuota } from "@/lib/commission";
 import { getQuota, recentLeadOpens } from "@/lib/activity-tracking";
 import { logAdminAudit, logProfileActivityBatch } from "@/lib/activity-log";
+import { tursoConfigured } from "@/lib/turso";
+import { listProfileActivity } from "@/lib/turso-audit";
 import {
   SECTION_FIELDS,
   displayUserId,
@@ -130,32 +132,52 @@ export async function GET(request: Request) {
         .groupBy(leads.status),
       // Section locks + short display ID + dual email (profiles side-table).
       getProfileExtras(targetId),
-      // User-visible activity trail. Staff also see entries an Admin has hidden;
-      // the account owner never does.
-      db
-        .select({
-          id: profileActivityLogs.id,
-          action: profileActivityLogs.action,
-          section: profileActivityLogs.section,
-          field: profileActivityLogs.field,
-          oldValue: profileActivityLogs.oldValue,
-          newValue: profileActivityLogs.newValue,
-          note: profileActivityLogs.note,
-          actorId: profileActivityLogs.actorId,
-          actorName: profileActivityLogs.actorName,
-          actorRole: profileActivityLogs.actorRole,
-          hidden: profileActivityLogs.hidden,
-          editedByAdmin: profileActivityLogs.editedByAdmin,
-          createdAt: profileActivityLogs.createdAt,
-        })
-        .from(profileActivityLogs)
-        .where(
-          isStaff(viewer.role)
-            ? eq(profileActivityLogs.userId, targetId)
-            : sql`${profileActivityLogs.userId} = ${targetId} and ${profileActivityLogs.hidden} = false`,
-        )
-        .orderBy(desc(profileActivityLogs.createdAt), desc(profileActivityLogs.id))
-        .limit(100),
+      // User-visible activity trail — read directly from Turso when configured
+      // (staff also see hidden entries; the account owner never does).
+      tursoConfigured()
+        ? listProfileActivity(targetId, isStaff(viewer.role), 100)
+            .then((rows) =>
+              rows.map((r) => ({
+                id: r.id,
+                action: r.action,
+                section: r.section,
+                field: r.field,
+                oldValue: r.oldValue,
+                newValue: r.newValue,
+                note: r.note,
+                actorId: (r as { actorId?: string | null }).actorId ?? null,
+                actorName: r.actorName,
+                actorRole: r.actorRole,
+                hidden: r.hidden,
+                editedByAdmin: r.editedByAdmin,
+                createdAt: r.createdAt,
+              })),
+            )
+            .catch(() => [] as Array<Record<string, unknown>>)
+        : db
+            .select({
+              id: profileActivityLogs.id,
+              action: profileActivityLogs.action,
+              section: profileActivityLogs.section,
+              field: profileActivityLogs.field,
+              oldValue: profileActivityLogs.oldValue,
+              newValue: profileActivityLogs.newValue,
+              note: profileActivityLogs.note,
+              actorId: profileActivityLogs.actorId,
+              actorName: profileActivityLogs.actorName,
+              actorRole: profileActivityLogs.actorRole,
+              hidden: profileActivityLogs.hidden,
+              editedByAdmin: profileActivityLogs.editedByAdmin,
+              createdAt: profileActivityLogs.createdAt,
+            })
+            .from(profileActivityLogs)
+            .where(
+              isStaff(viewer.role)
+                ? eq(profileActivityLogs.userId, targetId)
+                : sql`${profileActivityLogs.userId} = ${targetId} and ${profileActivityLogs.hidden} = false`,
+            )
+            .orderBy(desc(profileActivityLogs.createdAt), desc(profileActivityLogs.id))
+            .limit(100),
     ]);
 
     payload.kycDocuments = kycDocs;
@@ -194,7 +216,7 @@ export async function GET(request: Request) {
     payload.idCardEmail = extras?.idCardEmail ?? "company";
     payload.activityLog = activityRows.map((r) => ({
       ...r,
-      createdAt: r.createdAt ? r.createdAt.toISOString() : null,
+      createdAt: r.createdAt instanceof Date ? r.createdAt.toISOString() : r.createdAt ? String(r.createdAt) : null,
     }));
 
     if (include.includes("earnings")) {

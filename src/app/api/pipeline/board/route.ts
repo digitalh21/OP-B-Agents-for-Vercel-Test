@@ -1,12 +1,14 @@
-export const runtime = 'nodejs';
-import { and, count, eq, isNull, isNotNull, sql } from "drizzle-orm";
+export const runtime = "nodejs";
+
+import { and, count, eq, sql } from "drizzle-orm";
 import { db } from "@/db";
-import { leads, niches, users } from "@/db/schema";
+import { crmLeads, leads, niches, users } from "@/db/schema";
 import { audit, fail, handleError, ok } from "@/lib/api";
 import { asUserId, requireStaff } from "@/lib/auth";
-import { ASSIGNED_STAGES, UNASSIGNED_STAGES } from "@/lib/rbac";
+import { ASSIGNED_STAGES, DEALS_WON_STAGES } from "@/lib/rbac";
 import { applyToLead, getFieldPolicy } from "@/lib/field-visibility";
 import { recordLeadHistory } from "@/lib/lead-history";
+import { routeLeadsToLostTab, safeSetCrmPipelineStatus } from "@/lib/research-leads";
 import { ensureSeed } from "@/lib/seed";
 
 export const dynamic = "force-dynamic";
@@ -24,6 +26,7 @@ const CARD_COLUMNS = {
   competitorReviews: leads.competitorReviews,
   status: leads.status,
   callStatus: leads.callStatus,
+  leadStatus: leads.leadStatus,
   leadCode: leads.leadCode,
   assignedAgentId: leads.assignedAgentId,
   assignedAt: leads.assignedAt,
@@ -37,15 +40,12 @@ const CARD_COLUMNS = {
 };
 
 /**
- * GET /api/pipeline/board?pipeline=assigned|unassigned
+ * GET /api/pipeline/board?pipeline=assigned|deals
  *
- * Pipeline A (assigned) — 7 stages: New (assigned today), In Process, Call back,
- *   No Response, Reject/Not Interest, Payment Approval, Closed Won (mgmt only).
- *   Every lead here has an agent.
- *
- * Pipeline B (unassigned) — 3 stages, management only: UnAssigned (fresh),
- *   No Response (auto-unassigned), Reject/Not Interest (auto-unassigned).
- *   Every lead here has NO agent.
+ * 1. Assigned Leads Pipeline (`assigned`):
+ *    New · Pending · In Process · Call back · No Response · Reject / Not Interest
+ * 2. Deals Won Pipeline (`deals`):
+ *    Payment Approval · Closed Won · Archived
  */
 export async function GET(request: Request) {
   try {
@@ -53,9 +53,7 @@ export async function GET(request: Request) {
     const staff = await requireStaff();
     const url = new URL(request.url);
     const pipelineParam = url.searchParams.get("pipeline") ?? "assigned";
-    const which: "assigned" | "unassigned" | "backcheck" | "deals" = (["unassigned", "backcheck", "deals"] as string[]).includes(pipelineParam)
-      ? (pipelineParam as typeof which)
-      : "assigned";
+    const which: "assigned" | "deals" = pipelineParam === "deals" ? "deals" : "assigned";
     const nicheId = Number(url.searchParams.get("nicheId") ?? 0) || 0;
     const agentId = asUserId(url.searchParams.get("agentId"));
     const q = (url.searchParams.get("q") ?? "").trim();
@@ -64,26 +62,22 @@ export async function GET(request: Request) {
     const policy = await getFieldPolicy();
 
     const shared = [
+      sql`upper(coalesce(${leads.researchStatus}, '')) NOT IN ('RETURNED', 'RETURN_TO_RESEARCH_AND_ASSIGN_TO_SYS', 'LOST_LEAD', 'LOST', 'VERIFIED', 'READY_TO_ASSIGN', 'READY')` as never,
+      sql`upper(coalesce(${leads.poolStatus}, '')) NOT IN ('RETURNED_TO_RESEARCH', 'LOST_LEAD', 'READY_TO_ASSIGN')` as never,
+      sql`${leads.status} <> 'LOST'` as never,
       nicheId ? eq(leads.nicheId, nicheId) : undefined,
       agentId ? eq(leads.assignedAgentId, agentId) : undefined,
-      q ? (sql`(${leads.businessName} ilike ${`%${q}%`} or ${leads.phone} ilike ${`%${q}%`} or coalesce(${leads.leadCode}, '') ilike ${`%${q}%`})` as never) : undefined,
+      q
+        ? (sql`(${leads.businessName} ilike ${`%${q}%`} or ${leads.phone} ilike ${`%${q}%`} or coalesce(${leads.leadCode}, '') ilike ${`%${q}%`})` as never)
+        : undefined,
     ].filter(Boolean) as never[];
 
-    // 2c Backed Check + 2d Deals Won sub-pipelines; the assigned board no longer
-    // shows Payment Approval / Closed Won columns (leads auto-route downstream).
-    const BOARD_ASSIGNED = ASSIGNED_STAGES.filter((st) => st.key !== "PAYMENT_APPROVAL" && st.key !== "CLOSED");
-    const BACKCHECK_STAGES = [
-      { key: "PAYMENT_APPROVAL", label: "Pending Backend Review", staffOnly: true, virtual: false },
-      { key: "CHECKED", label: "Cleared by Backend", staffOnly: true, virtual: false },
-      { key: "BACKCHECK_APPROVE", label: "Approve → Deals Won", staffOnly: true, virtual: true },
-      { key: "BACKCHECK_SEND_BACK", label: "Send Back (rework)", staffOnly: true, virtual: true },
-    ];
-    const DEALS_STAGES = [
-      { key: "CLOSED", label: "Deals Won", staffOnly: true, virtual: false },
-      { key: "LOST", label: "Lost / Returned", staffOnly: true, virtual: false },
-    ];
-    const stages =
-      which === "unassigned" ? UNASSIGNED_STAGES : which === "backcheck" ? BACKCHECK_STAGES : which === "deals" ? DEALS_STAGES : BOARD_ASSIGNED;
+    // Assigned Leads Pipeline kanban columns (matches reference layout):
+    // New, In Process, Call back, No Response, Reject / Not Interest.
+    const BOARD_ASSIGNED = ASSIGNED_STAGES.filter(
+      (st) => !["PENDING", "PAYMENT_APPROVAL", "CLOSED"].includes(st.key),
+    );
+    const stages = which === "deals" ? DEALS_WON_STAGES : BOARD_ASSIGNED;
 
     /* ---------- per-column counts ---------- */
     const countList = await Promise.all(
@@ -133,14 +127,16 @@ export async function GET(request: Request) {
       cards: columnValues[i] ?? [],
     }));
 
-    /* ---------- header totals scoped to this pipeline ---------- */
+    /* ---------- header totals ---------- */
     const scopeWhere = and(...shared) as never;
     const [totals] = await db
       .select({
-        total: sql<number>`count(*)::int`,
-        unassigned: sql<number>`count(*) filter (where ${leads.assignedAgentId} is null)::int`,
+        total: sql<number>`count(*) filter (where ${leads.archivedForAgent} = false and ${leads.status} <> 'ARCHIVED')::int`,
+        pending: sql<number>`count(*) filter (where ${leads.archivedForAgent} = false and (${leads.status} = 'PENDING' or (${leads.status} = 'NEW' and (upper(coalesce(${leads.leadStatus}, '')) = 'PENDING' or upper(coalesce(${leads.callStatus}, '')) = 'PENDING'))))::int`,
+        paymentApproval: sql<number>`count(*) filter (where ${leads.status} = 'PAYMENT_APPROVAL' and ${leads.archivedForAgent} = false)::int`,
         won: sql<number>`count(*) filter (where ${leads.status} = 'CLOSED')::int`,
-        value: sql<number>`coalesce(sum(${leads.dealAmount}) filter (where ${leads.status} = 'CLOSED'), 0)::float`,
+        archived: sql<number>`count(*) filter (where ${leads.status} = 'ARCHIVED' or ${leads.archivedForAgent} = true)::int`,
+        value: sql<number>`coalesce(sum(${leads.dealAmount}) filter (where ${leads.status} in ('CLOSED', 'ARCHIVED')), 0)::float`,
       })
       .from(leads)
       .where(scopeWhere);
@@ -159,54 +155,35 @@ export async function GET(request: Request) {
 }
 
 /** Builds the WHERE clause for a stage within its pipeline. */
-function buildStageFilter(stageKey: string, shared: never[], which: "assigned" | "unassigned" | "backcheck" | "deals") {
+function buildStageFilter(stageKey: string, shared: never[], which: "assigned" | "deals") {
   const filters: never[] = [...shared];
 
-  // Backed Check: leads with an agent sitting in Payment Approval. The two
-  // action columns are pure drop targets (no own cards).
-  if (which === "backcheck") {
-    filters.push(isNotNull(leads.assignedAgentId) as never);
+  // Deals Won Pipeline: Payment Approval -> Closed Won -> Archived
+  if (which === "deals") {
     if (stageKey === "PAYMENT_APPROVAL") {
       filters.push(eq(leads.status, "PAYMENT_APPROVAL") as never);
-      filters.push(eq(leads.backendCheck, false) as never);
-    } else if (stageKey === "CHECKED") {
-      filters.push(eq(leads.backendCheck, true) as never);
-    } else {
-      filters.push(sql`false` as never);
+      filters.push(eq(leads.archivedForAgent, false) as never);
+    } else if (stageKey === "CLOSED") {
+      filters.push(eq(leads.status, "CLOSED") as never);
+      filters.push(eq(leads.archivedForAgent, false) as never);
+    } else if (stageKey === "ARCHIVED") {
+      filters.push(sql`(${leads.status} = 'ARCHIVED' or ${leads.archivedForAgent} = true)` as never);
     }
     return filters;
   }
 
-  // Deals Won pipeline: CLOSED + LOST, auto-routed from the main board.
-  if (which === "deals") {
-    filters.push(eq(leads.status, stageKey) as never);
-    return filters;
-  }
+  // Assigned Leads Pipeline: New, Pending, In Process, Call back, No Response, Reject / Not Interest
+  filters.push(eq(leads.archivedForAgent, false) as never);
+  filters.push(sql`${leads.status} <> 'ARCHIVED'` as never);
 
-  if (which === "unassigned") {
-    // Pipeline B: nobody owns the lead
-    filters.push(isNull(leads.assignedAgentId) as never);
-    filters.push(eq(leads.archivedForAgent, false) as never);
-
-    if (stageKey === "UNASSIGNED") {
-      // fresh pool: never worked, or manually returned without a status
-      filters.push(
-        sql`(${leads.unassignReason} is null or ${leads.unassignReason} = 'MANUAL' or ${leads.unassignReason} = 'AGENT_LOST')` as never,
-      );
-    } else if (stageKey === "UNASSIGNED_NO_RESPONSE") {
-      filters.push(eq(leads.status, "NO_RESPONSE") as never);
-    } else if (stageKey === "UNASSIGNED_REJECTED") {
-      filters.push(eq(leads.status, "REJECTED") as never);
-    }
-    return filters;
-  }
-
-  // Pipeline A: an agent owns the lead
-  filters.push(isNotNull(leads.assignedAgentId) as never);
-
-  if (stageKey === "NEW") {
-    filters.push(eq(leads.status, "NEW") as never);
-    filters.push(sql`${leads.assignedAt}::date = current_date` as never);
+  if (stageKey === "PENDING") {
+    filters.push(
+      sql`(${leads.status} = 'PENDING' or (${leads.status} = 'NEW' and (upper(coalesce(${leads.leadStatus}, '')) = 'PENDING' or upper(coalesce(${leads.callStatus}, '')) = 'PENDING')))` as never,
+    );
+  } else if (stageKey === "NEW") {
+    filters.push(
+      sql`(${leads.status} = 'NEW' and upper(coalesce(${leads.leadStatus}, '')) <> 'PENDING' and upper(coalesce(${leads.callStatus}, '')) <> 'PENDING')` as never,
+    );
   } else {
     filters.push(eq(leads.status, stageKey) as never);
   }
@@ -214,10 +191,22 @@ function buildStageFilter(stageKey: string, shared: never[], which: "assigned" |
 }
 
 /** Maps a joined row into a policy-aware card. */
-function serializeCard(row: Record<string, unknown>, policy: ReturnType<typeof getFieldPolicy> extends Promise<infer T> ? T : never, role: string) {
+function serializeCard(
+  row: Record<string, unknown>,
+  policy: ReturnType<typeof getFieldPolicy> extends Promise<infer T> ? T : never,
+  role: string,
+) {
+  const rawStatus = String(row.status ?? "NEW");
+  const isPendingAlias =
+    rawStatus === "NEW" &&
+    (String(row.leadStatus ?? "").toUpperCase() === "PENDING" ||
+      String(row.callStatus ?? "").toUpperCase() === "PENDING");
+  const effectiveStatus = isPendingAlias ? "PENDING" : rawStatus;
+
   return {
     ...applyToLead(row, policy, role),
     id: row.id as number,
+    status: effectiveStatus,
     assignedAgentId: row.assignedAgentId as number | null,
     accessUnlocked: row.accessUnlocked as boolean,
     callCount: row.callCount as number,
@@ -241,9 +230,7 @@ function serializeCard(row: Record<string, unknown>, policy: ReturnType<typeof g
 }
 
 /**
- * PATCH — drag-and-drop move.
- * Dropping into either auto-recycle stage clears the owner while preserving the
- * status label, so the lead lands in the Unassigned Pipeline ready for re-assignment.
+ * PATCH — drag-and-drop or stage move on the Pipeline Board.
  */
 export async function PATCH(request: Request) {
   try {
@@ -255,56 +242,81 @@ export async function PATCH(request: Request) {
       reason?: string;
     };
     const leadId = Number(body.leadId ?? 0);
-    const toStage = String(body.toStage ?? "");
+    const toStage = String(body.toStage ?? "").trim().toUpperCase();
     if (!leadId || !toStage) return fail("leadId and toStage are required", 422);
 
     const [leadBefore] = await db
-      .select({ status: leads.status, assignedAgentId: leads.assignedAgentId, backendCheck: leads.backendCheck })
+      .select({
+        id: leads.id,
+        leadCode: leads.leadCode,
+        status: leads.status,
+        assignedAgentId: leads.assignedAgentId,
+      })
       .from(leads)
       .where(eq(leads.id, leadId))
       .limit(1);
     if (!leadBefore) return fail("Lead not found", 404);
 
+    // Marking a lead as LOST ("Lost Lead") automatically routes it into Research -> Lost Leads tab
+    if (toStage === "LOST" || toStage === "LOST_LEAD") {
+      const routed = await routeLeadsToLostTab({
+        pipelineIds: [leadId],
+        actorId: staff.id,
+        actorLabel: `${staff.name} (${staff.role})`,
+        reason: body.reason || "Marked as Lost Lead from Lead Pipeline",
+      });
+      await audit({
+        actorId: staff.id,
+        actorRole: staff.role,
+        leadId,
+        action: "LEAD_MARKED_LOST",
+        detail: `Lead routed to Research → Lost Leads tab`,
+        meta: { toStage: "LOST", routed },
+      });
+      return ok({ lead: { id: leadId, status: "LOST" }, routedToLostTab: true });
+    }
+
     const patch: Record<string, unknown> = { updatedAt: new Date() };
 
-    // ---- Pipeline B targets: unassign but KEEP the status label ----
-    if (toStage === "UNASSIGNED") {
-      patch.assignedAgentId = null;
-      patch.assignedAt = null;
-      patch.lastTouchedAt = null;
-      patch.accessUnlocked = false;
-      patch.unassignReason = body.reason ? "MANUAL" : "MANUAL";
-    } else if (toStage === "UNASSIGNED_NO_RESPONSE") {
-      patch.assignedAgentId = null;
-      patch.assignedAt = null;
-      patch.accessUnlocked = false;
-      patch.status = "NO_RESPONSE"; // label preserved, owner cleared
-      patch.unassignReason = "AUTO_NO_RESPONSE";
-    } else if (toStage === "UNASSIGNED_REJECTED") {
-      patch.assignedAgentId = null;
-      patch.assignedAt = null;
-      patch.accessUnlocked = false;
-      patch.status = "REJECTED"; // label preserved, owner cleared
-      patch.unassignReason = "AUTO_REJECTED";
-    } else if (toStage === "BACKCHECK_APPROVE") {
-      // Backed Check → approve: mark checked, auto-route to Deals Won
-      patch.status = "CLOSED";
-      patch.backendCheck = true;
-      patch.backendCheckedAt = new Date();
+    if (toStage === "PENDING") {
+      patch.status = "PENDING";
+      patch.leadStatus = "Pending";
+      patch.pipelineStatus = "Pending";
+      patch.callStatus = "Pending";
+      patch.archivedForAgent = false;
+    } else if (toStage === "ARCHIVED") {
+      patch.status = "ARCHIVED";
+      patch.leadStatus = "Archived";
+      patch.pipelineStatus = "Archived";
+      patch.callStatus = "Archived";
       patch.archivedForAgent = true;
-    } else if (toStage === "BACKCHECK_SEND_BACK") {
-      // Backed Check → reject: back to the agent's In Process column
-      patch.status = "IN_PROGRESS";
-      patch.backendCheck = false;
-      patch.backendCheckedAt = null;
-      patch.lastTouchedAt = null;
-    } else if (toStage === "LOST") {
-      patch.status = "LOST";
-    } else if (toStage === "NEW" || toStage === "IN_PROGRESS" || toStage === "CALLBACK" || toStage === "NO_RESPONSE" || toStage === "REJECTED" || toStage === "PAYMENT_APPROVAL" || toStage === "CLOSED" || toStage === "ARCHIVED") {
-      // ---- Pipeline A targets ----
+    } else if (toStage === "CLOSED") {
+      patch.status = "CLOSED";
+      patch.leadStatus = "Closed Won";
+      patch.pipelineStatus = "Closed Won";
+      patch.callStatus = "Closed Won";
+      patch.archivedForAgent = false;
+    } else if (toStage === "PAYMENT_APPROVAL") {
+      patch.status = "PAYMENT_APPROVAL";
+      patch.leadStatus = "Payment Approval";
+      patch.pipelineStatus = "Payment Approval";
+      patch.callStatus = "Payment Approval";
+      patch.archivedForAgent = false;
+    } else if (
+      toStage === "NEW" ||
+      toStage === "IN_PROGRESS" ||
+      toStage === "CALLBACK" ||
+      toStage === "NO_RESPONSE" ||
+      toStage === "REJECTED"
+    ) {
       patch.status = toStage;
+      patch.archivedForAgent = false;
       patch.unassignReason = null;
-      if (toStage === "CLOSED") patch.archivedForAgent = true;
+      if (toStage === "NEW") {
+        patch.leadStatus = "New";
+        patch.pipelineStatus = "New";
+        patch.callStatus = "New";
+      }
       const moveAgentId = asUserId(body.agentId);
       if (moveAgentId) {
         patch.assignedAgentId = moveAgentId;
@@ -318,7 +330,23 @@ export async function PATCH(request: Request) {
       .update(leads)
       .set(patch as never)
       .where(eq(leads.id, leadId))
-      .returning({ id: leads.id, status: leads.status, assignedAgentId: leads.assignedAgentId, unassignReason: leads.unassignReason });
+      .returning({
+        id: leads.id,
+        status: leads.status,
+        assignedAgentId: leads.assignedAgentId,
+        unassignReason: leads.unassignReason,
+      });
+
+    if (leadBefore.leadCode && typeof patch.leadStatus === "string") {
+      await db
+        .update(crmLeads)
+        .set({
+          leadStatus: patch.leadStatus,
+          callStatus: (patch.callStatus as string | undefined) ?? undefined,
+        })
+        .where(eq(crmLeads.leadCode, leadBefore.leadCode));
+      await safeSetCrmPipelineStatus({ leadCode: leadBefore.leadCode }, patch.leadStatus);
+    }
 
     if (updated) {
       await recordLeadHistory({
@@ -326,9 +354,6 @@ export async function PATCH(request: Request) {
         actor: { id: staff.id, role: staff.role, name: staff.name },
         changes: [
           { field: "Status", oldValue: leadBefore.status, newValue: updated.status },
-          ...("backendCheck" in patch
-            ? [{ field: "Backend Check", oldValue: leadBefore.backendCheck, newValue: patch.backendCheck }]
-            : []),
           ...(updated.assignedAgentId !== leadBefore.assignedAgentId
             ? [{ field: "Assigned Agent", oldValue: leadBefore.assignedAgentId, newValue: updated.assignedAgentId }]
             : []),
@@ -340,7 +365,7 @@ export async function PATCH(request: Request) {
       actorId: staff.id,
       actorRole: staff.role,
       leadId,
-      action: toStage.startsWith("UNASSIGNED") ? "LEAD_UNASSIGNED" : "LEAD_STAGE_CHANGED",
+      action: "LEAD_STAGE_CHANGED",
       detail: `→ ${toStage}${body.reason ? ` (${body.reason})` : ""}`,
       meta: { toStage },
     });

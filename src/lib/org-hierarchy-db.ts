@@ -10,7 +10,8 @@
  * Exposed through /api/internal/side-effects so the public routes can stay on
  * the Edge runtime.
  */
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import { db } from "@/db";
 import { profiles, users } from "@/db/schema";
 import { logAdminAudit } from "@/lib/activity-log";
@@ -27,7 +28,23 @@ import {
 } from "@/lib/org-hierarchy";
 
 const POSITIONS: Position[] = ["SUPER_ADMIN", "ADMIN", "MANAGER", "TEAM_LEAD", "HR", "AGENT"];
+/** Second profiles handle used to translate profiles.reports_to (FK -> profiles.id) back to a user_id. */
+const managerProfiles = alias(profiles, "manager_profiles");
 const CAN_EDIT = ["ADMIN", "HR"];
+
+/**
+ * Guarantees the unique index the profiles upsert relies on for
+ * `ON CONFLICT ("user_id")`. Idempotent; fail-open — if the index cannot be
+ * created (e.g. legacy duplicates), the save handler falls back to an
+ * explicit SELECT-then-UPDATE/INSERT instead of failing.
+ */
+async function ensureProfilesUserIdUniqueIndex(): Promise<void> {
+  try {
+    await db.execute(sql.raw(`CREATE UNIQUE INDEX IF NOT EXISTS profiles_user_id_unique_idx ON public.profiles (user_id)`));
+  } catch (e) {
+    console.error("[org-hierarchy] profiles_user_id_unique_idx ensure failed (fallback path will be used):", e instanceof Error ? e.message : e);
+  }
+}
 
 export type OrgPayload = {
   people: Person[];
@@ -55,9 +72,12 @@ export async function readOrgPeople(): Promise<Person[]> {
       isActive: users.isActive,
       profileRole: profiles.role,
       profileReportsTo: profiles.reportsTo,
+      // profiles.reports_to is an FK to profiles(id) — translate it back to the manager's user_id.
+      profileReportsToUserId: managerProfiles.userId,
     })
     .from(users)
     .leftJoin(profiles, eq(profiles.userId, users.id))
+    .leftJoin(managerProfiles, eq(managerProfiles.id, profiles.reportsTo))
     .orderBy(users.name);
 
   return rows.map((r) => {
@@ -71,7 +91,7 @@ export async function readOrgPeople(): Promise<Person[]> {
       email: r.email,
       role,
       orgLevel,
-      reportingToId: (r.profileReportsTo ?? r.userReportsTo ?? null) as string | null,
+      reportingToId: (r.profileReportsToUserId ?? r.userReportsTo ?? null) as string | null,
       isActive: r.isActive,
     };
   });
@@ -117,6 +137,8 @@ export async function saveOrgHierarchy(input: {
   });
   if (adminsAfter.length === 0) return { ok: false, status: 422, error: "At least one Admin must remain" };
 
+  await ensureProfilesUserIdUniqueIndex();
+
   const applied: Array<{ id: string; name: string; detail: string }> = [];
   for (const u of updates) {
     const targetId = u.id;
@@ -145,10 +167,83 @@ export async function saveOrgHierarchy(input: {
 
     if (Object.keys(userPatch).length) await db.update(users).set(userPatch).where(eq(users.id, targetId));
     if (Object.keys(profilePatch).length) {
-      await db
-        .insert(profiles)
-        .values({ userId: targetId, ...profilePatch })
-        .onConflictDoUpdate({ target: profiles.userId, set: { ...profilePatch, updatedAt: new Date() } });
+      // Only the required/changed fields — never untouched columns or explicit
+      // defaults. Raw SQL keeps the payload to (user_id, role?, reports_to?, updated_at).
+      // NOTE: profiles.reports_to has FK profiles_reports_to_fkey -> profiles(id),
+      // so the manager's USER id must be translated to their profiles.id first.
+      const now = new Date();
+      const hasReports = "reportsTo" in profilePatch;
+      const roleVal = typeof profilePatch.role === "string" ? profilePatch.role : null;
+      let reportsToProfileId: string | null = null;
+      if (hasReports && profilePatch.reportsTo) {
+        const reportsToUserId = String(profilePatch.reportsTo);
+        const [mp] = await db
+          .select({ id: profiles.id })
+          .from(profiles)
+          .where(eq(profiles.userId, reportsToUserId))
+          .limit(1);
+        if (mp) {
+          reportsToProfileId = mp.id;
+        } else {
+          const created = await db.execute<{ id: string }>(
+            sql`INSERT INTO "profiles" ("user_id", "updated_at") VALUES (${reportsToUserId}, ${now}) RETURNING "id"`,
+          );
+          reportsToProfileId = created.rows[0]?.id ?? null;
+        }
+      }
+
+      try {
+        if (hasReports && roleVal) {
+          await db.execute(
+            sql`INSERT INTO "profiles" ("user_id", "role", "reports_to", "updated_at") VALUES (${targetId}, ${roleVal}, ${reportsToProfileId}, ${now}) ON CONFLICT ("user_id") DO UPDATE SET "role" = EXCLUDED."role", "reports_to" = EXCLUDED."reports_to", "updated_at" = EXCLUDED."updated_at"`,
+          );
+        } else if (hasReports) {
+          await db.execute(
+            sql`INSERT INTO "profiles" ("user_id", "reports_to", "updated_at") VALUES (${targetId}, ${reportsToProfileId}, ${now}) ON CONFLICT ("user_id") DO UPDATE SET "reports_to" = EXCLUDED."reports_to", "updated_at" = EXCLUDED."updated_at"`,
+          );
+        } else if (roleVal) {
+          await db.execute(
+            sql`INSERT INTO "profiles" ("user_id", "role", "updated_at") VALUES (${targetId}, ${roleVal}, ${now}) ON CONFLICT ("user_id") DO UPDATE SET "role" = EXCLUDED."role", "updated_at" = EXCLUDED."updated_at"`,
+          );
+        }
+      } catch (upsertError) {
+        // Safe fallback: if ON CONFLICT is unavailable, UPDATE the existing
+        // row or INSERT a new one; surface the exact DB error if that fails too.
+        const upsertMessage = upsertError instanceof Error ? upsertError.message : String(upsertError);
+        try {
+          const [existing] = await db
+            .select({ id: profiles.id })
+            .from(profiles)
+            .where(eq(profiles.userId, targetId))
+            .limit(1);
+          if (existing) {
+            const sets: Array<ReturnType<typeof sql>> = [];
+            if (hasReports) sets.push(sql`"reports_to" = ${reportsToProfileId}`);
+            if (roleVal) sets.push(sql`"role" = ${roleVal}`);
+            sets.push(sql`"updated_at" = ${now}`);
+            await db.execute(sql`UPDATE "profiles" SET ${sql.join(sets, sql`, `)} WHERE "user_id" = ${targetId}`);
+          } else if (hasReports && roleVal) {
+            await db.execute(
+              sql`INSERT INTO "profiles" ("user_id", "role", "reports_to", "updated_at") VALUES (${targetId}, ${roleVal}, ${reportsToProfileId}, ${now})`,
+            );
+          } else if (hasReports) {
+            await db.execute(
+              sql`INSERT INTO "profiles" ("user_id", "reports_to", "updated_at") VALUES (${targetId}, ${reportsToProfileId}, ${now})`,
+            );
+          } else if (roleVal) {
+            await db.execute(
+              sql`INSERT INTO "profiles" ("user_id", "role", "updated_at") VALUES (${targetId}, ${roleVal}, ${now})`,
+            );
+          }
+        } catch (fallbackError) {
+          const fallbackMessage = fallbackError instanceof Error ? fallbackError.message : String(fallbackError);
+          return {
+            ok: false,
+            status: 500,
+            error: `profiles upsert failed for ${person.name} (${targetId}): ${upsertMessage} | fallback failed: ${fallbackMessage}`,
+          };
+        }
+      }
     }
     applied.push({ id: targetId, name: person.name, detail: detail.join(", ") });
   }

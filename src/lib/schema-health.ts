@@ -43,9 +43,9 @@ const REQUIRED: Array<{ key: string; label: string; detail: string; table: strin
   {
     key: "leads",
     label: "Leads & Status Trigger",
-    detail: "leads + pipeline_status / call_status / assigned_agent_id / pool_status + assignment trigger",
+    detail: "leads + pipeline_status / call_status / assigned_agent_id / pool_status / research_status / returned_from_pipeline_at / returned_by + assignment trigger",
     table: "leads",
-    columns: ["pipeline_status", "call_status", "assigned_agent_id", "pool_status", "lead_status"],
+    columns: ["pipeline_status", "call_status", "assigned_agent_id", "pool_status", "lead_status", "research_status", "returned_from_pipeline_at", "returned_by"],
   },
   {
     key: "queues",
@@ -92,7 +92,7 @@ const EXTRA_TABLES: Record<string, string[]> = {
 
 const SETTING_KEYS: Record<string, string[]> = {
   layout: ["platform_pages_layout", "nav_layout"],
-  autosync: ["auto_sync_config", "role_menu_visibility"],
+  autosync: ["auto_sync_config", "role_menu_visibility", "automation_cron_config", "auto_schedule_config"],
 };
 
 const TURSO_LABELS: Record<string, string> = {

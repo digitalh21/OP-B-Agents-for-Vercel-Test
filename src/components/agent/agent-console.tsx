@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { ChevronLeft, ChevronRight, Lock, PhoneCall, RefreshCcw, Repeat, Search, Star } from "lucide-react";
+import { ChevronLeft, ChevronRight, PhoneCall, RefreshCcw, Repeat, Search, Star } from "lucide-react";
 import { toast } from "sonner";
 import { useApp } from "@/components/app-shell";
 import { LeadModal } from "@/components/agent/lead-modal";
@@ -43,6 +43,8 @@ function extraChips(lead: Record<string, unknown>): string[] {
 
 function statusTone(status: string) {
   switch (status) {
+    case "PENDING":
+      return "border-cyan-200 bg-cyan-50 text-cyan-700";
     case "IN_PROGRESS":
       return "border-blue-200 bg-blue-50 text-blue-700";
     case "CALLBACK":
@@ -281,7 +283,6 @@ export function AgentConsole() {
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-1.5">
                   <p className="truncate text-sm font-bold">{str(lead.business_name) ?? `Lead #${lead.id}`}</p>
-                  {lead.phone__masked ? <Lock className="h-3.5 w-3.5 shrink-0 text-amber-500" /> : null}
                 </div>
                 <p className="truncate text-[11px] text-muted-foreground">
                   {str(lead.lead_code) ?? `#${lead.id}`} · {str(lead.city_keyword) ?? "—"}

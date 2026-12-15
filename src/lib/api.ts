@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { eq } from "drizzle-orm";
 import { db } from "@/db";
-import { auditLogs, users } from "@/db/schema";
+import { users } from "@/db/schema";
 import { HttpError } from "./auth";
 import { tursoConfigured } from "@/lib/turso";
 import { insertAudit, systemAudit } from "@/lib/turso-audit";
@@ -35,11 +35,14 @@ async function actorName(actorId: string | null | undefined): Promise<string | n
 }
 
 /**
- * Central system-audit writer (logins, lead changes, approvals, tickets, …).
+ * Central system-audit writer (logins, lead changes, approvals, tickets, cron runs…).
  *
- * Turso is the system of record: every event is appended to `turso_audit_logs`
- * over HTTP. Postgres is used only when Turso is not configured, or as an
- * emergency spillover when a Turso write fails, so an event is never lost.
+ * DIRECT-TO-TURSO: every event is appended straight to `turso_audit_logs` via
+ * `@libsql/client/web` and is NEVER first-written to Supabase. Postgres audit
+ * tables are no longer a write target (or an automatic spillover) for new
+ * activity logs; historical Supabase rows remain readable through the
+ * migration tooling only. Fail-open: a Turso outage logs an error but never
+ * turns the business mutation into a 500.
  */
 export async function audit(entry: {
   actorId?: string | null;
@@ -49,33 +52,26 @@ export async function audit(entry: {
   detail?: string;
   meta?: Record<string, unknown>;
 }) {
-  if (tursoConfigured()) {
-    try {
-      const name = await actorName(entry.actorId).catch(() => null);
-      await insertAudit(
-        systemAudit({
-          actorId: entry.actorId ?? null,
-          actorName: name,
-          actorRole: entry.actorRole ?? null,
-          action: entry.action,
-          detail: entry.detail ?? null,
-          meta: entry.meta ?? null,
-          leadId: entry.leadId ?? null,
-        }),
-      );
-      return;
-    } catch (e) {
-      console.error("[audit] Turso append failed — spilling to Postgres:", e instanceof Error ? e.message : e);
-    }
+  if (!tursoConfigured()) {
+    console.error("[audit] Turso not configured (TURSO_DATABASE_URL/TURSO_AUTH_TOKEN) — activity log skipped (no Supabase write)");
+    return;
   }
-  await db.insert(auditLogs).values({
-    actorId: entry.actorId ?? null,
-    actorRole: entry.actorRole ?? null,
-    leadId: entry.leadId ?? null,
-    action: entry.action,
-    detail: entry.detail ?? null,
-    meta: entry.meta ?? null,
-  });
+  try {
+    const name = await actorName(entry.actorId).catch(() => null);
+    await insertAudit(
+      systemAudit({
+        actorId: entry.actorId ?? null,
+        actorName: name,
+        actorRole: entry.actorRole ?? null,
+        action: entry.action,
+        detail: entry.detail ?? null,
+        meta: entry.meta ?? null,
+        leadId: entry.leadId ?? null,
+      }),
+    );
+  } catch (e) {
+    console.error("[audit] Turso append failed (no Supabase fallback):", e instanceof Error ? e.message : e);
+  }
 }
 
 export function parseIntOr(value: string | null | undefined, fallback: number) {

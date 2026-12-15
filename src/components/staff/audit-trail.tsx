@@ -300,7 +300,17 @@ export function AuditTrail() {
   /* ------------------------------------------------------------------ */
 
   return (
-    <div className="space-y-4 p-3 sm:p-4 lg:p-6">
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-bold text-slate-900">Audit Trail</h1>
+          <p className="mt-0.5 text-sm text-slate-500">Activity &amp; audit logs plus the Turso storage offload and migration controls</p>
+        </div>
+        <Button size="sm" className="gap-1.5 rounded-lg bg-blue-500 px-4 py-2 text-sm font-bold text-white shadow-sm hover:bg-blue-600" onClick={exportCsv}>
+          <Download className="h-4 w-4" /> Export CSV
+        </Button>
+      </div>
+
       {/* ---- KPI cards ---- */}
       <div className="grid grid-cols-3 gap-2 sm:gap-3">
         <Stat label="Events (24h)" value={num(global.today)} tone="info" className="p-4" />

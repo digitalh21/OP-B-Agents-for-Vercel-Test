@@ -8,6 +8,7 @@ import { canSeeMenu, normalizeRole } from "@/lib/menu-visibility";
 import { getPublicFlags } from "@/lib/settings";
 import { requireUser } from "@/lib/auth";
 import { maskPhone, type LeadRow } from "@/lib/lead-sheet";
+import { fieldRoleForUser, getFieldPolicy, modeFor } from "@/lib/field-visibility";
 
 export const dynamic = "force-dynamic";
 
@@ -33,6 +34,9 @@ export async function GET(request: Request) {
     }
 
     const isAgent = user.role === "AGENT";
+    const fieldPolicy = await getFieldPolicy();
+    const fieldRole = await fieldRoleForUser(user);
+    const hiddenForRole = (key: string) => modeFor(fieldPolicy, key, fieldRole) === "HIDDEN";
     const url = new URL(request.url);
     const q = (url.searchParams.get("q") ?? "").trim();
     // Niches filter visibility is Admin-controlled per role. When the active
@@ -55,6 +59,9 @@ export async function GET(request: Request) {
     const assignedAgent = !assignedIsUnassigned && UUID_RE.test(assignedRaw) ? assignedRaw : null;
 
     const conds = [
+      sql`upper(coalesce(${crmLeads.researchStatus}, '')) NOT IN ('RETURNED', 'RETURN_TO_RESEARCH_AND_ASSIGN_TO_SYS', 'LOST_LEAD', 'LOST')`,
+      sql`upper(coalesce(${crmLeads.poolStatus}, '')) NOT IN ('RETURNED_TO_RESEARCH', 'LOST_LEAD')`,
+      sql`lower(coalesce(${crmLeads.leadStatus}, '')) NOT IN ('lost lead', 'lost / returned to pool')`,
       isAgent ? eq(crmLeads.assignedAgentId, user.id) : undefined,
       (assignedIsUnassigned || scope === "unassigned") && !isAgent ? sql`${crmLeads.assignedAgentId} is null` : undefined,
       assignedAgent && !isAgent ? eq(crmLeads.assignedAgentId, assignedAgent) : undefined,
@@ -74,12 +81,15 @@ export async function GET(request: Request) {
 
     const where = conds.length ? and(...conds) : undefined;
 
-    const rows = await db
-      .select()
+    const { leads: pipelineLeadsTable } = await import("@/db/schema");
+    const rowsRaw = await db
+      .select({ lead: crmLeads, pipelineAssignedAt: pipelineLeadsTable.assignedAt })
       .from(crmLeads)
+      .leftJoin(pipelineLeadsTable, eq(pipelineLeadsTable.leadCode, crmLeads.leadCode))
       .where(where)
       .orderBy(desc(crmLeads.createdAt), desc(crmLeads.id))
       .limit(500);
+    const rows = rowsRaw.map((x) => ({ ...x.lead, assignedAt: x.lead.assignedAt ?? x.pipelineAssignedAt ?? null }));
 
     // filter options reflect what THIS viewer is allowed to see
     const base = isAgent ? eq(crmLeads.assignedAgentId, user.id) : undefined;
@@ -117,41 +127,59 @@ export async function GET(request: Request) {
         .groupBy(crmLeads.leadStatus),
     ]);
 
-    const data: LeadRow[] = rows.map((r) => ({
-      id: r.id,
-      lead_code: r.leadCode,
-      city_keyword: r.cityKeyword,
-      title: r.title,
-      rating: r.rating === null ? null : Number(r.rating),
-      reviews: r.reviews,
-      niche_or_category: r.nicheOrCategory,
-      opens_at: r.opensAt,
-      website_status: r.websiteStatus,
-      website: r.website,
-      status_service: r.statusService,
-      call_status: r.callStatus,
-      lead_status: r.leadStatus,
-      pipeline_status: r.pipelineStatus,
-      pool_status: r.poolStatus,
-      assigned_agent_id: r.assignedAgentId,
-      created_at: r.createdAt ? r.createdAt.toISOString() : null,
-      mobile_no: isAgent ? maskPhone(r.mobileNo) : r.mobileNo,
-      gmap_link: isAgent ? null : r.gmapLink,
-      lead_close_amount: isAgent ? null : r.leadCloseAmount,
-      has_gmap: Boolean(r.gmapLink),
-      has_amount: r.leadCloseAmount !== null,
-      masked: isAgent,
-    }));
+    const data: LeadRow[] = rows.map((r) => {
+      const base: LeadRow = {
+        id: r.id,
+        lead_code: r.leadCode,
+        city_keyword: r.cityKeyword,
+        title: r.title,
+        rating: r.rating === null ? null : Number(r.rating),
+        reviews: r.reviews,
+        niche_or_category: r.nicheOrCategory,
+        opens_at: r.opensAt,
+        website_status: r.websiteStatus,
+        website: r.website,
+        status_service: r.statusService,
+        call_status: r.callStatus,
+        lead_status: r.leadStatus,
+        pipeline_status: r.pipelineStatus,
+        pool_status: r.poolStatus,
+        assigned_agent_id: r.assignedAgentId,
+        assigned_at: r.assignedAt ? new Date(r.assignedAt).toISOString() : null,
+        created_at: r.createdAt ? r.createdAt.toISOString() : null,
+        mobile_no: isAgent ? maskPhone(r.mobileNo) : r.mobileNo,
+        gmap_link: isAgent ? null : r.gmapLink,
+        lead_close_amount: isAgent ? null : r.leadCloseAmount,
+        has_gmap: Boolean(r.gmapLink),
+        has_amount: r.leadCloseAmount !== null,
+        masked: isAgent,
+      };
+      // Strict Role Field Visibility Matrix: omit hidden fields entirely for this role.
+      if (hiddenForRole("phone")) delete (base as Partial<LeadRow>).mobile_no;
+      if (hiddenForRole("gmap_link")) delete (base as Partial<LeadRow>).gmap_link;
+      if (hiddenForRole("city_keyword")) delete (base as Partial<LeadRow>).city_keyword;
+      if (hiddenForRole("opens_at")) delete (base as Partial<LeadRow>).opens_at;
+      if (hiddenForRole("website_status")) delete (base as Partial<LeadRow>).website_status;
+      if (hiddenForRole("website_url")) delete (base as Partial<LeadRow>).website;
+      if (hiddenForRole("service_status")) delete (base as Partial<LeadRow>).status_service;
+      if (hiddenForRole("rating")) delete (base as Partial<LeadRow>).rating;
+      if (hiddenForRole("reviews_count")) delete (base as Partial<LeadRow>).reviews;
+      if (hiddenForRole("niche_category")) delete (base as Partial<LeadRow>).niche_or_category;
+      if (hiddenForRole("business_name")) delete (base as Partial<LeadRow>).title;
+      if (hiddenForRole("lead_code")) delete (base as Partial<LeadRow>).lead_code;
+      if (hiddenForRole("call_status")) delete (base as Partial<LeadRow>).call_status;
+      return base;
+    });
 
     return ok({
       leads: data,
       total: data.length,
       viewer: { id: user.id, role: user.role, isAgent },
       niches: nicheRows.map((n) => n.v).filter(Boolean),
-      statuses: statusRows.map((n) => n.v).filter(Boolean),
+      statuses: statusRows.map((n) => n.v).filter((v): v is string => Boolean(v) && !['ready to assign','returned','ready_to_assign'].includes(String(v).toLowerCase())),
       callStatuses: callStatuses.map((n) => n.v).filter(Boolean),
       statusCounts: Object.fromEntries(statusCountsRows.filter((r) => r.v).map((r) => [String(r.v), Number(r.n)])),
-      pipelineStatusCounts: Object.fromEntries(pipelineCountsRows.filter((r) => r.v).map((r) => [String(r.v), Number(r.n)])),
+      pipelineStatusCounts: Object.fromEntries(pipelineCountsRows.filter((r) => r.v && !['ready to assign','returned','ready_to_assign'].includes(String(r.v).toLowerCase())).map((r) => [String(r.v), Number(r.n)])),
       agents: agentRows.map((a) => ({ id: a.id, name: a.name, role: a.role, customUserId: a.customUserId })),
     });
   } catch (error) {

@@ -4,8 +4,12 @@ import { db } from "@/db";
 import { auditLogs, callLogs, dealApprovals, leads, niches, uploads, users, leadHistory } from "@/db/schema";
 import { audit, fail, handleError, ok } from "@/lib/api";
 import { diffLeadChanges, recordLeadHistory } from "@/lib/lead-history";
-import { asUserId, requireStaff } from "@/lib/auth";
-import { applyFieldPolicy, getFieldPolicy, modeFor, projectLead } from "@/lib/field-visibility";
+import { routeLeadsToLostTab } from "@/lib/research-leads";
+import { isManagementRole } from "@/lib/roles";
+import { asUserId, getOrgPosition, requireStaff } from "@/lib/auth";
+import { applyFieldPolicy, fieldRoleForUser, getFieldPolicy, modeFor, projectLead } from "@/lib/field-visibility";
+import { tursoConfigured } from "@/lib/turso";
+import { listAudit } from "@/lib/turso-audit";
 
 export const dynamic = "force-dynamic";
 
@@ -15,6 +19,9 @@ export async function GET(_request: Request, { params }: Params) {
   try {
     const staff = await requireStaff();
     const policy = await getFieldPolicy();
+    const fieldRole = await fieldRoleForUser(staff);
+    const orgPosition = await getOrgPosition(staff.id);
+    const canSeeHistory = isManagementRole(staff.role, orgPosition);
     const id = Number((await params).id);
     const [row] = await db
       .select({ lead: leads, nicheName: sql<string>`coalesce(${niches.name}, 'Uncategorised')`, agentName: users.name, agentPhone: users.phone })
@@ -42,15 +49,21 @@ export async function GET(_request: Request, { params }: Params) {
         .where(eq(callLogs.leadId, id))
         .orderBy(desc(callLogs.createdAt))
         .limit(40),
-      db.select().from(auditLogs).where(eq(auditLogs.leadId, id)).orderBy(desc(auditLogs.createdAt)).limit(40),
+      tursoConfigured()
+        ? listAudit({ mode: "system", page: 1, pageSize: 40, filters: { leadId: id } })
+            .then((r) => r.rows as unknown as Array<Record<string, unknown>>)
+            .catch(() => [] as Array<Record<string, unknown>>)
+        : db.select().from(auditLogs).where(eq(auditLogs.leadId, id)).orderBy(desc(auditLogs.createdAt)).limit(40),
       db.select().from(uploads).where(eq(uploads.leadId, id)).orderBy(desc(uploads.createdAt)).limit(20),
       db.select().from(dealApprovals).where(eq(dealApprovals.leadId, id)).orderBy(desc(dealApprovals.createdAt)),
-      db
-        .select()
-        .from(leadHistory)
-        .where(eq(leadHistory.leadId, id))
-        .orderBy(desc(leadHistory.createdAt))
-        .limit(150),
+      canSeeHistory
+        ? db
+            .select()
+            .from(leadHistory)
+            .where(eq(leadHistory.leadId, id))
+            .orderBy(desc(leadHistory.createdAt))
+            .limit(150)
+        : Promise.resolve([] as Array<typeof leadHistory.$inferSelect>),
     ]);
 
     const raw = {
@@ -71,23 +84,25 @@ export async function GET(_request: Request, { params }: Params) {
         cycleCount: row.lead.cycleCount,
         batchId: row.lead.batchId,
         assignedAgentId: row.lead.assignedAgentId,
+        assignedAt: row.lead.assignedAt,
         lastTouchedAt: row.lead.lastTouchedAt,
         createdAt: row.lead.createdAt,
-        ...applyFieldPolicy(projectLead(raw), policy, staff.role),
+        ...applyFieldPolicy(projectLead(raw), policy, fieldRole),
       },
       agentName: row.agentName,
-      canDial: modeFor(policy, "phone", staff.role) !== "HIDDEN",
+      canDial: modeFor(policy, "phone", fieldRole) !== "HIDDEN",
       fieldPolicy: Object.fromEntries(
         Object.keys(policy)
-          .filter((k) => modeFor(policy, k, staff.role) !== "VISIBLE")
-          .map((k) => [k, modeFor(policy, k, staff.role)]),
+          .filter((k) => modeFor(policy, k, fieldRole) !== "VISIBLE")
+          .map((k) => [k, modeFor(policy, k, fieldRole)]),
       ),
       logs,
       trail,
       proofs,
       deals,
-      // management-only audit timeline (this endpoint is staff-gated)
-      history,
+      // Management-only lead history timeline (Super Admin/Admin/Manager/Team Lead)
+      history: canSeeHistory ? history : [],
+      canSeeHistory,
     });
   } catch (error) {
     return handleError(error);
@@ -156,19 +171,61 @@ export async function PATCH(request: Request, { params }: Params) {
       await recordLeadHistory({
         leadId: id,
         actor: { id: staff.id, role: staff.role, name: staff.name },
-        changes: [{ field: "Assigned Agent", oldValue: lead.assignedAgentId ?? null, newValue: `${agent.name} (${agentId})` }],
+        changes: [
+          {
+            field: "assigned_to",
+            oldValue: lead.assignedAgentId ?? null,
+            newValue: agent.name,
+            changeType: "ASSIGNMENT",
+            assignedTo: agentId,
+            assignedBy: staff.id,
+            assignedAt: new Date(),
+          },
+        ],
       });
-      return ok({ assignedAgentId: agentId });
+      return ok({ assignedAgentId: agentId, assignedAt: new Date().toISOString() });
     }
 
     if (action === "status") {
-      const status = String(body.status ?? lead.status);
-      await db.update(leads).set({ status, updatedAt: new Date() }).where(eq(leads.id, id));
+      const status = String(body.status ?? lead.status).toUpperCase();
+      if (status === "LOST" || status === "LOST_LEAD") {
+        const routed = await routeLeadsToLostTab({
+          pipelineIds: [id],
+          actorId: staff.id,
+          actorLabel: `${staff.name} (${staff.role})`,
+          reason: "Marked as Lost Lead from Lead Pipeline",
+        });
+        await audit({
+          actorId: staff.id,
+          actorRole: staff.role,
+          leadId: id,
+          action: "LEAD_MARKED_LOST",
+          detail: `${lead.status} → LOST (routed to Research → Lost Leads tab)`,
+          meta: { routed },
+        });
+        return ok({ status: "LOST", routedToLostTab: true });
+      }
+      await db
+        .update(leads)
+        .set({
+          status,
+          ...(status === "PENDING"
+            ? { leadStatus: "Pending", pipelineStatus: "Pending", callStatus: "Pending", archivedForAgent: false }
+            : status === "ARCHIVED"
+              ? { leadStatus: "Archived", pipelineStatus: "Archived", callStatus: "Archived", archivedForAgent: true }
+              : status === "CLOSED"
+                ? { leadStatus: "Closed Won", pipelineStatus: "Closed Won", callStatus: "Closed Won", archivedForAgent: false }
+                : {}),
+          updatedAt: new Date(),
+        })
+        .where(eq(leads.id, id));
       await audit({ actorId: staff.id, actorRole: staff.role, leadId: id, action: "STATUS_OVERRIDE", detail: `${lead.status} → ${status}` });
       await recordLeadHistory({
         leadId: id,
         actor: { id: staff.id, role: staff.role, name: staff.name },
-        changes: [{ field: "Status", oldValue: lead.status, newValue: status }],
+        changes: [
+          { field: "status", oldValue: lead.status, newValue: status, changeType: "STATUS_CHANGE", oldStatus: lead.status, newStatus: status },
+        ],
       });
       return ok({ status });
     }

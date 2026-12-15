@@ -149,7 +149,17 @@ export function CommissionPanel() {
   const totalBonus = bonuses.filter((b) => b.status === "APPROVED").reduce((s, b) => s + Number(b.amount), 0);
 
   return (
-    <div className="space-y-3 p-3 sm:p-4 lg:p-6">
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-bold text-slate-900">Commission &amp; Bonus</h1>
+          <p className="mt-0.5 text-sm text-slate-500">Commission structures, bonus allocations and payout history</p>
+        </div>
+        <Button size="sm" className="gap-1.5 rounded-lg bg-blue-500 px-4 py-2 text-sm font-bold text-white shadow-sm hover:bg-blue-600" onClick={() => void saveSlabs()} disabled={busy || !dirty || !canEdit}>
+          {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />} Save Commission
+        </Button>
+      </div>
+
       <div className="grid grid-cols-2 gap-2 lg:grid-cols-4">
         <Stat label="Active slabs" value={num(slabs.length)} hint="tiered per close" />
         <Stat label="Bonuses paid" value={inr(totalBonus)} tone="warn" hint="all agents" />

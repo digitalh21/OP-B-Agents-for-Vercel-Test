@@ -11,10 +11,10 @@ import { normalizeRole } from "@/lib/menu-visibility";
 
 export type LeadsheetEditAction = "callStatus" | "pipelineStatus" | "assign";
 
-import { CALL_STATUS_PRESETS, PIPELINE_STATUS_PRESETS } from "@/lib/lead-sheet";
+import { isValidCallStatus as checkCall, isValidPipelineStatus as checkPipeline } from "@/lib/lead-sheet";
 /** Spec-exact validators for the two distinct status lists. */
-export const isValidCallStatus = (v: string) => (CALL_STATUS_PRESETS as readonly string[]).includes(v);
-export const isValidPipelineStatus = (v: string) => (PIPELINE_STATUS_PRESETS as readonly string[]).includes(v);
+export const isValidCallStatus = checkCall;
+export const isValidPipelineStatus = checkPipeline;
 
 /** True when this role may edit this field inline right now. */
 export async function canEditLeadsheetField(

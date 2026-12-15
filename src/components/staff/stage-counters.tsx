@@ -6,6 +6,7 @@ import { cn } from "@/lib/utils";
 
 const STAGES = [
   { key: "ALL", label: "All", tone: "text-foreground" },
+  { key: "PENDING", label: "Pending", tone: "text-cyan-600" },
   { key: "IN_PROGRESS", label: "In Process", tone: "text-blue-600" },
   { key: "CALLBACK", label: "Call Back", tone: "text-amber-600" },
   { key: "NO_RESPONSE", label: "No Response", tone: "text-orange-600" },
@@ -29,7 +30,6 @@ export function StageCounters({
   nicheId?: number;
   agentId?: string;
   q?: string;
-  /** which board the counters describe */
   pipeline?: "assigned" | "unassigned";
   className?: string;
 }) {
@@ -64,13 +64,13 @@ export function StageCounters({
 
   return (
     <div className={cn("space-y-1.5", className)}>
-      <div className="grid grid-cols-3 gap-2 lg:grid-cols-6">
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
         {STAGES.map((stage) => (
-          <div key={stage.key} className="min-w-0 rounded-xl border bg-white p-2.5 shadow-sm">
-            <p className="truncate text-[9px] font-semibold uppercase tracking-wider text-muted-foreground sm:text-[10px]">
+          <div key={stage.key} className="min-w-0 rounded-xl border border-slate-200 bg-white px-3 py-3 shadow-sm">
+            <p className="truncate text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
               {stage.label}
             </p>
-            <p className={cn("mt-0.5 truncate text-lg font-bold tabular-nums sm:text-xl", stage.tone)}>
+            <p className={cn("mt-1 truncate text-3xl font-bold tabular-nums leading-none", stage.tone)}>
               {num(counts[stage.key] ?? 0)}
             </p>
           </div>

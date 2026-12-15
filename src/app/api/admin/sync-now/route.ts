@@ -8,7 +8,7 @@ import { describeDatabaseUrl } from "@/lib/db-url";
 import { b2Authorize } from "@/utils/b2Storage";
 import { invalidateSettings, setSetting } from "@/lib/settings";
 import { logAdminAudit } from "@/lib/activity-log";
-import { tursoConfigured, tursoPing } from "@/lib/turso";
+import { ensureTursoSchema, tursoConfigured, tursoPing } from "@/lib/turso";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
@@ -45,6 +45,40 @@ export async function POST(request: Request) {
     const t0 = Date.now();
     try {
       await ensureTables();
+      // Explicitly ensure all Research / Pipeline / Automation workflow columns & settings exist idempotently (zero DROP statements).
+      await db.execute(
+        sql.raw(`
+          ALTER TABLE "leads" ADD COLUMN IF NOT EXISTS "research_status" text DEFAULT 'FRESH';
+          ALTER TABLE "leads" ADD COLUMN IF NOT EXISTS "returned_from_pipeline_at" timestamp with time zone;
+          ALTER TABLE "leads" ADD COLUMN IF NOT EXISTS "returned_by" text;
+          ALTER TABLE "pipeline_leads" ADD COLUMN IF NOT EXISTS "research_status" text;
+          ALTER TABLE "pipeline_leads" ADD COLUMN IF NOT EXISTS "returned_from_pipeline_at" timestamp with time zone;
+          ALTER TABLE "pipeline_leads" ADD COLUMN IF NOT EXISTS "returned_by" text;
+          ALTER TABLE "research_leads" ADD COLUMN IF NOT EXISTS "returned_from_pipeline_at" timestamp with time zone;
+          ALTER TABLE "research_leads" ADD COLUMN IF NOT EXISTS "returned_by" text;
+          CREATE INDEX IF NOT EXISTS "idx_leads_research_status" ON "leads" ("research_status");
+          CREATE INDEX IF NOT EXISTS "idx_pipeline_leads_research_status" ON "pipeline_leads" ("research_status");
+          CREATE INDEX IF NOT EXISTS "idx_research_leads_returned_at" ON "research_leads" ("returned_from_pipeline_at");
+          DELETE FROM "profiles" a USING "profiles" b WHERE a."user_id" = b."user_id" AND a.ctid > b.ctid;
+          CREATE UNIQUE INDEX IF NOT EXISTS profiles_user_id_unique_idx ON public.profiles (user_id);
+          INSERT INTO "system_settings" ("key", "value") VALUES ('automation_cron_config', '{"assignReadyToAssign":true,"unassignUntouchedNew":true,"cycleRejectedLeads":true,"archiveApprovedDeals":true,"closeStaleDialers":true,"routeLostLeadsToResearch":true}') ON CONFLICT ("key") DO NOTHING;
+          INSERT INTO "system_settings" ("key", "value") VALUES ('auto_schedule_config', '{"enabled":false,"frequency":"daily","runTime":"00:00","timezone":"Asia/Kolkata","rules":{"assignReadyToAssign":true,"unassignUntouchedNew":true,"cycleRejectedLeads":true,"archiveApprovedDeals":true,"closeStaleDialers":true,"routeLostLeadsToResearch":true}}') ON CONFLICT ("key") DO NOTHING;
+          UPDATE "leads" SET "call_status" = 'Lost Lead' WHERE lower(coalesce("call_status", '')) = 'lost / returned to pool';
+          UPDATE "leads" SET "lead_status" = 'Lost Lead' WHERE lower(coalesce("lead_status", '')) = 'lost / returned to pool';
+          UPDATE "pipeline_leads" SET "call_status" = 'Lost Lead' WHERE lower(coalesce("call_status", '')) = 'lost / returned to pool';
+          UPDATE "pipeline_leads" SET "lead_status" = 'Lost Lead' WHERE lower(coalesce("lead_status", '')) = 'lost / returned to pool';
+          ALTER TABLE "lead_history" ADD COLUMN IF NOT EXISTS "assigned_to" uuid;
+          ALTER TABLE "lead_history" ADD COLUMN IF NOT EXISTS "assigned_by" uuid;
+          ALTER TABLE "lead_history" ADD COLUMN IF NOT EXISTS "assigned_at" timestamp with time zone;
+          ALTER TABLE "lead_history" ADD COLUMN IF NOT EXISTS "old_status" text;
+          ALTER TABLE "lead_history" ADD COLUMN IF NOT EXISTS "new_status" text;
+          CREATE INDEX IF NOT EXISTS "lead_history_assigned_idx" ON "lead_history" ("assigned_to");
+          ALTER TABLE "leads" ADD COLUMN IF NOT EXISTS "assigned_at" timestamp with time zone;
+          ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "daily_lead_limit" integer;
+          CREATE TABLE IF NOT EXISTS "cron_execution_logs" ("id" serial PRIMARY KEY NOT NULL, "run_type" text DEFAULT 'FULL' NOT NULL, "rules_ran" jsonb DEFAULT '[]' NOT NULL, "total_processed" integer DEFAULT 0 NOT NULL, "breakdown" jsonb DEFAULT '{}' NOT NULL, "triggered_by" uuid, "triggered_by_name" text, "triggered_by_role" text, "created_at" timestamp with time zone DEFAULT now() NOT NULL);
+          CREATE INDEX IF NOT EXISTS "idx_cron_execution_created" ON "cron_execution_logs" ("created_at");
+        `),
+      );
       schemaSync = { ok: true, ms: Date.now() - t0, error: null };
     } catch (e) {
       schemaSync = { ok: false, ms: Date.now() - t0, error: e instanceof Error ? e.message.slice(0, 220) : "sync failed" };
@@ -99,10 +133,13 @@ export async function POST(request: Request) {
           error: acct ? null : "b2_authorize_account rejected the credentials",
         };
       })(),
-      // Turso (libSQL): also creates the audit/support tables idempotently.
+      // Turso (libSQL): CREATE TABLE IF NOT EXISTS turso_audit_logs (+ support tables)
+      // runs idempotently here and on first Turso access in every writer/reader.
       (async () => {
         if (!tursoConfigured()) return { ok: false, configured: false, ms: null as number | null, host: null as string | null, error: "Turso env vars missing" };
         const t = Date.now();
+        const schema = await ensureTursoSchema();
+        if (!schema.ok) return { ok: false, configured: true, ms: Date.now() - t, host: null as string | null, error: schema.error };
         const ping = await tursoPing();
         return { ok: ping.ok, configured: true, ms: Date.now() - t, host: ping.host, error: ping.error };
       })(),

@@ -125,7 +125,7 @@ const LEADSHEET_EDIT_TOGGLES: Array<{
   {
     key: "leadsheet_edit_pipeline_status_enabled",
     title: "Leadsheet: Allow Pipeline Status Change",
-    description: "ON: inline Pipeline Status dropdown (New / In Process / Callback / … / Lost / Returned to Pool). Lost returns the lead to the pool and clears the assignee. OFF: read-only pill.",
+    description: "ON: inline Pipeline Status dropdown (New / Pending / In Process / Callback / … / Lost Lead). Lost Lead routes the lead to Research → Lost Leads tab and clears the assignee. OFF: read-only pill.",
   },
   {
     key: "leadsheet_edit_assigned_enabled",

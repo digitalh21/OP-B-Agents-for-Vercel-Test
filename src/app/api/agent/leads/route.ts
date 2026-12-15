@@ -3,7 +3,7 @@ import { db } from "@/db";
 import { callLogs, leads, niches } from "@/db/schema";
 import { handleError, ok, parseIntOr } from "@/lib/api";
 import { requireUser } from "@/lib/auth";
-import { getFieldPolicy, applyToLead, modeFor } from "@/lib/field-visibility";
+import { getFieldPolicy, applyToLead, fieldRoleForUser, modeFor } from "@/lib/field-visibility";
 import { ensureSeed } from "@/lib/seed";
 import { hiddenNicheIds } from "@/lib/queries";
 import { canSeeNichesFilter } from "@/lib/rbac";
@@ -11,7 +11,7 @@ import { getPublicFlags } from "@/lib/settings";
 
 export const dynamic = "force-dynamic";
 
-const AGENT_TABS = ["IN_PROGRESS", "CALLBACK", "NO_RESPONSE", "PAYMENT_APPROVAL", "REJECTED", "NEW"] as const;
+const AGENT_TABS = ["NEW", "PENDING", "IN_PROGRESS", "CALLBACK", "NO_RESPONSE", "PAYMENT_APPROVAL", "REJECTED"] as const;
 
 export async function GET(request: Request) {
   try {
@@ -52,12 +52,17 @@ export async function GET(request: Request) {
     const filters = [
       eq(leads.assignedAgentId, user.id),
       eq(leads.archivedForAgent, false),
+      sql`upper(coalesce(${leads.researchStatus}, '')) NOT IN ('RETURNED', 'RETURN_TO_RESEARCH_AND_ASSIGN_TO_SYS', 'LOST_LEAD', 'LOST')`,
       inArray(leads.status, [...AGENT_TABS]),
     ];
-    // Status filter from My Leads: "ALL" (default) shows every stage; a
-    // specific stage actually filters rows + total (previously ignored).
     if (tab !== "ALL" && (AGENT_TABS as readonly string[]).includes(tab)) {
-      filters.push(eq(leads.status, tab));
+      if (tab === "PENDING") {
+        filters.push(
+          sql`(${leads.status} = 'PENDING' or (${leads.status} = 'NEW' and (upper(coalesce(${leads.leadStatus}, '')) = 'PENDING' or upper(coalesce(${leads.callStatus}, '')) = 'PENDING')))`,
+        );
+      } else {
+        filters.push(eq(leads.status, tab));
+      }
     }
     // "All niches" is unconditional: a niche hidden from the sidebar never removes
     // its leads from the master view (only an explicit hidden-niche id is locked above).
@@ -92,7 +97,6 @@ export async function GET(request: Request) {
           reviewsCount: leads.reviewsCount,
           competitorName: leads.competitorName,
           competitorReviews: leads.competitorReviews,
-          accessUnlocked: leads.accessUnlocked,
           callCount: leads.callCount,
           lastTouchedAt: leads.lastTouchedAt,
           assignedAt: leads.assignedAt,
@@ -128,7 +132,6 @@ export async function GET(request: Request) {
       id: r.id,
       nicheId: r.nicheId,
       nicheColor: r.nicheColor,
-      accessUnlocked: r.accessUnlocked,
       callCount: r.callCount,
       lastTouchedAt: r.lastTouchedAt,
       assignedAt: r.assignedAt,

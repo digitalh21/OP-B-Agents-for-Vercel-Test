@@ -2,7 +2,7 @@ import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import { and, eq } from "drizzle-orm";
 import { db } from "@/db";
-import { users } from "@/db/schema";
+import { profiles, users } from "@/db/schema";
 import { signHmac } from "@/lib/password";
 
 // Re-exported from the pure (Next-free) module so CLI scripts like
@@ -264,6 +264,20 @@ export async function getImpersonatorId(): Promise<string | null> {
 export async function clearImpersonatorCookie() {
   const store = await cookies();
   store.delete(IMPERSONATOR_COOKIE);
+}
+
+export async function getOrgPosition(userId: string): Promise<string | null> {
+  try {
+    const [row] = await db
+      .select({ profileRole: profiles.role, orgLevel: users.orgLevel })
+      .from(users)
+      .leftJoin(profiles, eq(profiles.userId, users.id))
+      .where(eq(users.id, userId))
+      .limit(1);
+    return row?.profileRole ?? row?.orgLevel ?? null;
+  } catch {
+    return null;
+  }
 }
 
 /** Server-component guard: staff-only pages bounce agents back to the agent console. */

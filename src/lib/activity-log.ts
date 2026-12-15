@@ -1,5 +1,3 @@
-import { db } from "@/db";
-import { adminAuditLogs, profileActivityLogs } from "@/db/schema";
 import { tursoConfigured } from "@/lib/turso";
 import { adminAudit, insertAudit, insertAuditBatch, profileAudit } from "@/lib/turso-audit";
 
@@ -15,9 +13,11 @@ import { adminAudit, insertAudit, insertAuditBatch, profileAudit } from "@/lib/t
  *    this codebase ever UPDATEs or DELETEs from it, and no API route exposes
  *    such an operation, so the trail cannot be trimmed by the admins it records.
  *
- * Both streams are written to Turso (`turso_audit_logs`) when it is configured;
- * Postgres is the fallback when it is not, and the spillover if a Turso write
- * fails, so nothing is ever lost.
+ * DIRECT-TO-TURSO: both streams are written straight to Turso
+ * (`turso_audit_logs`) via `@libsql/client/web`. New activity logs are NEVER
+ * first-written to Supabase (no Postgres insert, no spillover on Turso
+ * failure); historical Supabase rows are only reachable through the
+ * one-time migration tooling.
  *
  * All writers are fail-open: an audit insert must never turn a successful
  * profile write into a 500, so errors are logged and swallowed.
@@ -77,11 +77,43 @@ export type ProfileLogEntry = {
   note?: string;
 };
 
-/** Appends one row to the user-visible profile activity log. */
+/** Appends one row to the user-visible profile activity log — directly to Turso. */
 export async function logProfileActivity(entry: ProfileLogEntry): Promise<void> {
-  if (tursoConfigured()) {
-    try {
-      await insertAudit(
+  if (!tursoConfigured()) {
+    console.error("[activity-log] Turso not configured — profile activity log skipped (no Supabase write)");
+    return;
+  }
+  try {
+    await insertAudit(
+      profileAudit({
+        userId: entry.userId,
+        actorId: entry.actor.id,
+        actorName: entry.actor.name,
+        actorRole: entry.actor.role,
+        action: entry.action,
+        section: entry.section ?? null,
+        field: entry.field ?? null,
+        oldValue: safeValue(entry.field, entry.oldValue),
+        newValue: safeValue(entry.field, entry.newValue),
+        note: entry.note ?? null,
+      }),
+    );
+  } catch (e) {
+    console.error("[activity-log] Turso profile insert failed (no Supabase fallback):", e instanceof Error ? e.message : e);
+  }
+}
+
+/** Appends several field-level rows directly to Turso in one batch. */
+export async function logProfileActivityBatch(entries: ProfileLogEntry[]): Promise<void> {
+  const rows = entries.filter(Boolean);
+  if (rows.length === 0) return;
+  if (!tursoConfigured()) {
+    console.error("[activity-log] Turso not configured — batch profile activity log skipped (no Supabase write)");
+    return;
+  }
+  try {
+    await insertAuditBatch(
+      rows.map((entry) =>
         profileAudit({
           userId: entry.userId,
           actorId: entry.actor.id,
@@ -94,74 +126,10 @@ export async function logProfileActivity(entry: ProfileLogEntry): Promise<void> 
           newValue: safeValue(entry.field, entry.newValue),
           note: entry.note ?? null,
         }),
-      );
-      return;
-    } catch (e) {
-      console.error("[activity-log] Turso profile insert failed — spilling to Postgres:", e instanceof Error ? e.message : e);
-    }
-  }
-  try {
-    await db.insert(profileActivityLogs).values({
-      userId: entry.userId,
-      actorId: entry.actor.id,
-      actorName: entry.actor.name,
-      actorRole: entry.actor.role,
-      action: entry.action,
-      section: entry.section ?? null,
-      field: entry.field ?? null,
-      oldValue: safeValue(entry.field, entry.oldValue),
-      newValue: safeValue(entry.field, entry.newValue),
-      note: entry.note ?? null,
-    });
-  } catch (e) {
-    console.error("[activity-log] profile activity insert failed", e instanceof Error ? e.message : e);
-  }
-}
-
-/** Appends several field-level rows in one statement. */
-export async function logProfileActivityBatch(entries: ProfileLogEntry[]): Promise<void> {
-  const rows = entries.filter(Boolean);
-  if (rows.length === 0) return;
-  if (tursoConfigured()) {
-    try {
-      await insertAuditBatch(
-        rows.map((entry) =>
-          profileAudit({
-            userId: entry.userId,
-            actorId: entry.actor.id,
-            actorName: entry.actor.name,
-            actorRole: entry.actor.role,
-            action: entry.action,
-            section: entry.section ?? null,
-            field: entry.field ?? null,
-            oldValue: safeValue(entry.field, entry.oldValue),
-            newValue: safeValue(entry.field, entry.newValue),
-            note: entry.note ?? null,
-          }),
-        ),
-      );
-      return;
-    } catch (e) {
-      console.error("[activity-log] Turso batch insert failed — spilling to Postgres:", e instanceof Error ? e.message : e);
-    }
-  }
-  try {
-    await db.insert(profileActivityLogs).values(
-      rows.map((entry) => ({
-        userId: entry.userId,
-        actorId: entry.actor.id,
-        actorName: entry.actor.name,
-        actorRole: entry.actor.role,
-        action: entry.action,
-        section: entry.section ?? null,
-        field: entry.field ?? null,
-        oldValue: safeValue(entry.field, entry.oldValue),
-        newValue: safeValue(entry.field, entry.newValue),
-        note: entry.note ?? null,
-      })),
+      ),
     );
   } catch (e) {
-    console.error("[activity-log] batch insert failed", e instanceof Error ? e.message : e);
+    console.error("[activity-log] Turso batch insert failed (no Supabase fallback):", e instanceof Error ? e.message : e);
   }
 }
 
@@ -190,41 +158,26 @@ function requestContext(request?: Request): { ip: string | null; ua: string | nu
  */
 export async function logAdminAudit(entry: AdminAuditEntry): Promise<void> {
   const { ip, ua } = requestContext(entry.request);
-  if (tursoConfigured()) {
-    try {
-      await insertAudit(
-        adminAudit({
-          adminId: entry.admin.id,
-          adminName: entry.admin.name,
-          adminRole: entry.admin.role,
-          action: entry.action,
-          targetType: entry.targetType ?? null,
-          targetId: entry.targetId === null || entry.targetId === undefined ? null : String(entry.targetId),
-          detail: entry.detail ?? null,
-          meta: entry.meta ?? null,
-          ipAddress: ip,
-          userAgent: ua,
-        }),
-      );
-      return;
-    } catch (e) {
-      console.error("[activity-log] Turso admin audit insert failed — spilling to Postgres:", e instanceof Error ? e.message : e);
-    }
+  if (!tursoConfigured()) {
+    console.error("[activity-log] Turso not configured — admin audit log skipped (no Supabase write)");
+    return;
   }
   try {
-    await db.insert(adminAuditLogs).values({
-      adminId: entry.admin.id,
-      adminName: entry.admin.name,
-      adminRole: entry.admin.role,
-      action: entry.action,
-      targetType: entry.targetType ?? null,
-      targetId: entry.targetId === null || entry.targetId === undefined ? null : String(entry.targetId),
-      detail: entry.detail ?? null,
-      meta: entry.meta ?? null,
-      ipAddress: ip,
-      userAgent: ua,
-    });
+    await insertAudit(
+      adminAudit({
+        adminId: entry.admin.id,
+        adminName: entry.admin.name,
+        adminRole: entry.admin.role,
+        action: entry.action,
+        targetType: entry.targetType ?? null,
+        targetId: entry.targetId === null || entry.targetId === undefined ? null : String(entry.targetId),
+        detail: entry.detail ?? null,
+        meta: entry.meta ?? null,
+        ipAddress: ip,
+        userAgent: ua,
+      }),
+    );
   } catch (e) {
-    console.error("[activity-log] admin audit insert failed", e instanceof Error ? e.message : e);
+    console.error("[activity-log] Turso admin audit insert failed (no Supabase fallback):", e instanceof Error ? e.message : e);
   }
 }

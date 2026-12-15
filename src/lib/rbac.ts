@@ -3,6 +3,7 @@ import type { Role } from "./auth";
 
 export const LEAD_STATUSES = [
   "NEW",
+  "PENDING",
   "IN_PROGRESS",
   "CALLBACK",
   "NO_RESPONSE",
@@ -16,6 +17,7 @@ export const LEAD_STATUSES = [
 export type LeadStatus = (typeof LEAD_STATUSES)[number];
 
 export const AGENT_FILTERS = [
+  { key: "PENDING", label: "Pending", dot: "bg-cyan-500" },
   { key: "IN_PROGRESS", label: "In Process", dot: "bg-blue-500" },
   { key: "CALLBACK", label: "Call back", dot: "bg-amber-500" },
   { key: "NO_RESPONSE", label: "No Response", dot: "bg-orange-500" },
@@ -23,10 +25,6 @@ export const AGENT_FILTERS = [
   { key: "REJECTED", label: "Reject / Not Interest", dot: "bg-rose-500" },
 ] as const;
 
-/**
- * Pipedrive-style board order. UNASSIGNED is a virtual column (pool) and
- * CLOSED_WON is staff-only — it is never rendered on the agent primary view.
- */
 export type PipelineStage = {
   key: string;
   label: string;
@@ -36,6 +34,7 @@ export type PipelineStage = {
 
 export const PIPELINE_STAGES: PipelineStage[] = [
   { key: "NEW", label: "New", staffOnly: false, virtual: false },
+  { key: "PENDING", label: "Pending", staffOnly: false, virtual: false },
   { key: "IN_PROGRESS", label: "In Process", staffOnly: false, virtual: false },
   { key: "CALLBACK", label: "Call back", staffOnly: false, virtual: false },
   { key: "NO_RESPONSE", label: "No Response", staffOnly: false, virtual: false },
@@ -45,24 +44,26 @@ export const PIPELINE_STAGES: PipelineStage[] = [
 ];
 
 /**
- * Pipeline A — ASSIGNED LEADS (7 stages). Active work owned by an agent.
- * "New" = assigned today. Closed Won is management-only.
+ * Assigned Leads Pipeline (active work owned by an agent).
  */
 export const ASSIGNED_STAGES: PipelineStage[] = PIPELINE_STAGES;
 
 /**
- * Pipeline B — UNASSIGNED LEADS (3 stages, management view only).
- * Fresh pool plus auto-recycled leads that keep their status label.
+ * Deals Won Pipeline: Payment Approval -> Closed Won -> Archived.
  */
-export const UNASSIGNED_STAGES: PipelineStage[] = [
-  { key: "UNASSIGNED", label: "New in Pool", staffOnly: true, virtual: true },
-  { key: "UNASSIGNED_NO_RESPONSE", label: "No Response", staffOnly: true, virtual: true },
-  { key: "UNASSIGNED_REJECTED", label: "Reject / Not Interest", staffOnly: true, virtual: true },
+export const DEALS_WON_STAGES: PipelineStage[] = [
+  { key: "PAYMENT_APPROVAL", label: "Payment Approval", staffOnly: true, virtual: false },
+  { key: "CLOSED", label: "Closed Won", staffOnly: true, virtual: false },
+  { key: "ARCHIVED", label: "Archived", staffOnly: true, virtual: false },
 ];
+
+/** Retained empty for legacy compatibility — Pool Leads Pipeline was removed. */
+export const UNASSIGNED_STAGES: PipelineStage[] = [];
 
 /** Flat list of every status value used anywhere. */
 export const ALL_STATUS_KEYS = [
   "NEW",
+  "PENDING",
   "IN_PROGRESS",
   "CALLBACK",
   "NO_RESPONSE",
@@ -73,7 +74,7 @@ export const ALL_STATUS_KEYS = [
   "ARCHIVED",
 ] as const;
 
-export const STAFF_ONLY_STAGES = ["CLOSED", "UNASSIGNED"];
+export const STAFF_ONLY_STAGES = ["CLOSED", "ARCHIVED"];
 
 export const STATUS_META: Record<string, { label: string; className: string; kanban: string }> = {
   NEW: {
@@ -81,8 +82,13 @@ export const STATUS_META: Record<string, { label: string; className: string; kan
     className: "bg-slate-100 text-slate-700 border-slate-200",
     kanban: "bg-slate-50 border-slate-300",
   },
+  PENDING: {
+    label: "Pending",
+    className: "bg-cyan-50 text-cyan-700 border-cyan-200",
+    kanban: "bg-cyan-50/60 border-cyan-300",
+  },
   UNASSIGNED: {
-    label: "New in Pool",
+    label: "Ready To Assign",
     className: "bg-zinc-100 text-zinc-600 border-zinc-200",
     kanban: "bg-zinc-50 border-zinc-300",
   },
@@ -107,9 +113,9 @@ export const STATUS_META: Record<string, { label: string; className: string; kan
     kanban: "bg-rose-50/60 border-rose-300",
   },
   LOST: {
-    label: "Lost / Returned to Pool",
-    className: "bg-stone-100 text-stone-600 border-stone-300",
-    kanban: "bg-stone-50 border-stone-300",
+    label: "Lost Lead",
+    className: "bg-rose-50 text-rose-700 border-rose-300",
+    kanban: "bg-rose-50/60 border-rose-300",
   },
   CALLBACK: {
     label: "Callback",

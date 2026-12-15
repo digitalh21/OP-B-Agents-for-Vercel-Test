@@ -24,6 +24,7 @@ export type LeadRow = {
   pipeline_status: string | null;
   pool_status: string | null;
   assigned_agent_id: string | null;
+  assigned_at?: string | null;
   created_at: string | null;
   /** sensitive — masked/null for agents until revealed via POST /api/my-leads/[id] */
   mobile_no: string | null;
@@ -37,6 +38,7 @@ export type LeadRow = {
 /** Exact Call Status values used by the Leadsheet (source of truth). */
 export const CALL_STATUS_PRESETS = [
   "New",
+  "Pending",
   "In Process",
   "Callback",
   "No Response",
@@ -44,8 +46,7 @@ export const CALL_STATUS_PRESETS = [
   "Payment Approval",
   "Closed Won",
   "Archived",
-  "Lost / Returned to Pool",
-  "Pending",
+  "Lost Lead",
 ] as const;
 export type CallStatus = (typeof CALL_STATUS_PRESETS)[number];
 
@@ -53,18 +54,33 @@ export type CallStatus = (typeof CALL_STATUS_PRESETS)[number];
 export const PIPELINE_STATUS_PRESETS = [
   "Pool",
   "New",
+  "Pending",
   "Contacted",
   "Follow-Up",
   "Interested",
   "Demo Scheduled",
   "Negotiation",
+  "Payment Approval",
   "Closed Won",
-  "Closed Lost",
+  "Archived",
+  "Lost Lead",
   "Not Interested",
 ] as const;
 export type PipelineStatus = (typeof PIPELINE_STATUS_PRESETS)[number];
 
-const isPresetList = (list: readonly string[]) => (v: string) => list.includes(v);
+export function isLostLeadLabel(value: string | null | undefined): boolean {
+  const v = (value ?? "").trim().toLowerCase();
+  return (
+    v === "lost lead" ||
+    v === "lost / returned to pool" ||
+    v === "lost" ||
+    v === "lost_lead" ||
+    v === "closed lost"
+  );
+}
+
+const isPresetList = (list: readonly string[]) => (v: string) =>
+  list.includes(v) || v === "Lost / Returned to Pool" || v === "Closed Lost";
 export const isValidCallStatus = isPresetList(CALL_STATUS_PRESETS);
 export const isValidPipelineStatus = isPresetList(PIPELINE_STATUS_PRESETS);
 
@@ -74,7 +90,8 @@ export function withLivePipelineStatuses(live: ReadonlyArray<string | null | und
   const merged: string[] = [];
   for (const raw of [...PIPELINE_STATUS_PRESETS, ...(live ?? [])]) {
     const v = (raw ?? "").trim();
-    if (!v) continue;
+    if (!v || v.toLowerCase() === "lost / returned to pool") continue;
+    if (v.toLowerCase() === "ready to assign" || v.toLowerCase() === "returned" || v.toLowerCase() === "ready_to_assign") continue;
     const key = v.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
@@ -88,7 +105,7 @@ export function withLiveCallStatuses(live: ReadonlyArray<string | null | undefin
   const merged: string[] = [];
   for (const raw of [...CALL_STATUS_PRESETS, ...(live ?? [])]) {
     const v = (raw ?? "").trim();
-    if (!v) continue;
+    if (!v || v.toLowerCase() === "lost / returned to pool") continue;
     const key = v.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);

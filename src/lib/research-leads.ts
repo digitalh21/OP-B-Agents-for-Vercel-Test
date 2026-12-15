@@ -1,28 +1,29 @@
-import { eq, inArray, sql } from "drizzle-orm";
+import { eq, inArray, or, sql } from "drizzle-orm";
 import { db } from "@/db";
-import { crmLeads, researchLeads, users } from "@/db/schema";
+import { crmLeads, leads as pipelineLeads, niches, researchLeads, users } from "@/db/schema";
 
-/**
- * "Research and Assign to SYS" — shared types, validation, CSV parsing and the
- * staging -> production promotion used by both API routes.
- *
- * `research_leads` mirrors the strict 18-column `leads` shape exactly, so
- * promotion is a field-for-field copy with no mapping layer and no risk of
- * silently dropping a column.
- */
-
-// Single source of truth lives in the client-safe module; re-exported here so
-// server code keeps importing everything from "@/lib/research-leads".
 export {
   EDITABLE_FIELDS,
   LEAD_COLUMNS,
   RESEARCH_SOURCES,
   RESEARCH_STATUSES,
+  RESEARCH_STATUS_LABEL,
+  RESEARCH_STATUS_NEW,
+  isFreshResearchStatus,
+  isLostResearchStatus,
+  isReadyToAssignResearchStatus,
+  isReturnedResearchStatus,
+  isVerifiedResearchStatus,
+  normalizeResearchStatus,
   type ResearchSource,
   type ResearchStatus,
 } from "@/lib/research-types";
-// Also imported for local use — a re-export alone does not bind the names here.
-import { EDITABLE_FIELDS, RESEARCH_STATUSES, type ResearchStatus } from "@/lib/research-types";
+import {
+  EDITABLE_FIELDS,
+  RESEARCH_STATUSES,
+  normalizeResearchStatus,
+  type ResearchStatus,
+} from "@/lib/research-types";
 
 export type ResearchLeadInput = Partial<Record<(typeof EDITABLE_FIELDS)[number], unknown>> & {
   assigned_agent_id?: unknown;
@@ -57,10 +58,14 @@ export type ResearchLeadRow = {
   research_notes: string | null;
   source: string;
   researched_by: string | null;
+  returned_from_pipeline_at: string | null;
+  returned_by: string | null;
   created_at: string | null;
   updated_at: string | null;
   promoted_lead_id: number | null;
 };
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const str = (v: unknown, max = 500): string | null => {
   if (v === undefined || v === null) return null;
@@ -75,13 +80,6 @@ const num = (v: unknown): number | null => {
   return Number.isFinite(n) ? n : null;
 };
 
-/**
- * The validated, Drizzle-ready shape of a staging row.
- *
- * Typed concretely (not Record<string, unknown>) so it can be spread straight
- * into .insert(researchLeads).values(...) without weakening `title`, which is
- * NOT NULL and therefore must never be optional.
- */
 export type ValidatedResearchLead = {
   title: string;
   cityKeyword: string | null;
@@ -103,15 +101,6 @@ export type ValidatedResearchLead = {
 
 export type ValidationResult = { ok: true; value: ValidatedResearchLead } | { ok: false; error: string };
 
-/**
- * Validates and normalizes one staging row.
- *
- * Only `title` is mandatory (it is the business name and NOT NULL in `leads`);
- * everything else is optional so a researcher can save a half-finished row and
- * come back to it. Bounds match the live column types so promotion can never
- * fail on an out-of-range value: rating numeric(3,2), reviews integer,
- * lead_close_amount numeric(12,2).
- */
 export function validateResearchLead(input: ResearchLeadInput): ValidationResult {
   const title = str(input.title, 300);
   if (!title) return { ok: false, error: "Business name (title) is required" };
@@ -132,9 +121,10 @@ export function validateResearchLead(input: ResearchLeadInput): ValidationResult
     const v = str(input[key], 900);
     if (v && !/^https?:\/\//i.test(v)) return { ok: false, error: `${key} must start with http:// or https://` };
   }
-  const status = str(input.research_status, 20)?.toUpperCase() ?? null;
-  if (status && !(RESEARCH_STATUSES as readonly string[]).includes(status)) {
-    return { ok: false, error: `Unknown research status "${status}"` };
+  const rawStatus = str(input.research_status, 60);
+  const status = rawStatus ? normalizeResearchStatus(rawStatus) : null;
+  if (rawStatus && !(RESEARCH_STATUSES as readonly string[]).includes(status ?? "")) {
+    return { ok: false, error: `Unknown research status "${rawStatus}"` };
   }
 
   const value: ValidatedResearchLead = {
@@ -155,10 +145,9 @@ export function validateResearchLead(input: ResearchLeadInput): ValidationResult
   };
   if (status) value.researchStatus = status;
 
-  // Pre-selected agent: must be a real, active user id.
   const agent = str(input.assigned_agent_id, 64);
   if (agent) {
-    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(agent)) {
+    if (!UUID_RE.test(agent)) {
       return { ok: false, error: "assigned_agent_id must be a valid user UUID" };
     }
     value.assignedAgentId = agent;
@@ -172,7 +161,6 @@ export function validateResearchLead(input: ResearchLeadInput): ValidationResult
 /* CSV                                                                 */
 /* ------------------------------------------------------------------ */
 
-/** Header aliases accepted on upload, mapped to the canonical column name. */
 const HEADER_ALIASES: Record<string, string> = {
   lead_code: "lead_code", leadcode: "lead_code", code: "lead_code",
   city_keyword: "city_keyword", citykeyword: "city_keyword", city: "city_keyword",
@@ -195,7 +183,6 @@ const HEADER_ALIASES: Record<string, string> = {
 
 const slug = (h: string) => h.trim().toLowerCase().replace(/[\s-]+/g, "_").replace(/[^a-z0-9_]/g, "");
 
-/** Splits one CSV line, honouring double quotes and escaped "" inside them. */
 export function splitCsvLine(line: string): string[] {
   const out: string[] = [];
   let cur = "";
@@ -221,10 +208,6 @@ export type CsvParseResult = {
   unmapped: string[];
 };
 
-/**
- * Parses an uploaded CSV. Row 1 must be a header; unknown headers are reported
- * (not fatal) so a slightly-off export still imports the columns it does have.
- */
 export function parseLeadsCsv(text: string, maxRows = 1000): CsvParseResult {
   const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/).filter((l) => l.trim().length > 0);
   if (lines.length === 0) return { rows: [], errors: [{ line: 0, error: "The file is empty" }], headers: [], unmapped: [] };
@@ -256,30 +239,127 @@ export function parseLeadsCsv(text: string, maxRows = 1000): CsvParseResult {
 }
 
 /* ------------------------------------------------------------------ */
-/* Promotion: staging -> live leads                                    */
+/* Stage transitions & Promotion                                       */
 /* ------------------------------------------------------------------ */
 
 export type PromotionResult = {
-  promoted: Array<{ researchId: number; leadId: number; leadCode: string; title: string }>;
+  promoted: Array<{
+    researchId: number;
+    leadId: number;
+    leadCode: string;
+    title: string;
+    assignedAgentId: string | null;
+    targetStatus?: string;
+  }>;
   skipped: Array<{ researchId: number; title: string; reason: string }>;
 };
 
+export async function safeSetCrmPipelineStatus(leadCodeOrId: { id?: number; leadCode?: string }, pipelineStatus: string | null) {
+  try {
+    if (leadCodeOrId.id) {
+      await db.execute(sql`UPDATE "leads" SET "pipeline_status" = ${pipelineStatus} WHERE "id" = ${leadCodeOrId.id}`);
+    } else if (leadCodeOrId.leadCode) {
+      await db.execute(sql`UPDATE "leads" SET "pipeline_status" = ${pipelineStatus} WHERE "lead_code" = ${leadCodeOrId.leadCode}`);
+    }
+  } catch {
+    // Generated column on remote DB: automatically mirrors `lead_status`.
+  }
+}
+
 /**
- * Promotes staging rows into the live `leads` table.
- *
- * Per the workflow contract each promoted row gets a unique `lead_code` when it
- * does not already carry one, and BOTH `call_status` and `lead_status` are set
- * to 'New' so the lead arrives in the Leadsheet and Lead Pipeline as fresh work.
- * Promoted rows are kept in the queue, tagged SENT with the promoted lead id —
- * the workspace shows them with a "sent · lead #id" pill instead of deleting them.
+ * Step 1 -> Step 3: "Send to Verified Leads"
+ * Moves rows from `Fresh Upload Leads`, `Return to Research and Assign to SYS`, or `Lost Leads`
+ * into the `Verified Leads` tab (`research_status = 'VERIFIED'`).
  */
-export async function promoteResearchLeads(ids: number[], actorId: string): Promise<PromotionResult> {
+export async function sendLeadsToVerified(ids: number[], actorId: string): Promise<PromotionResult> {
   const promoted: PromotionResult["promoted"] = [];
   const skipped: PromotionResult["skipped"] = [];
   const targets = [...new Set(ids.filter((n) => Number.isInteger(n) && n > 0))];
   if (targets.length === 0) return { promoted, skipped };
 
-  // Full rows: every one of the 18 fields is copied across on promotion.
+  const staged = await db
+    .select()
+    .from(researchLeads)
+    .where(inArray(researchLeads.id, targets))
+    .orderBy(researchLeads.id);
+
+  if (staged.length === 0) return { promoted, skipped };
+  const now = new Date();
+
+  for (const r of staged) {
+    try {
+      const code = r.leadCode?.trim() || `RSH-${String(r.id).padStart(5, "0")}`;
+      await db
+        .update(researchLeads)
+        .set({
+          leadCode: code,
+          researchStatus: "VERIFIED",
+          poolStatus: "VERIFIED",
+          researchedBy: actorId,
+          updatedAt: now,
+        })
+        .where(eq(researchLeads.id, r.id));
+
+      if (r.leadCode) {
+        await db
+          .update(crmLeads)
+          .set({
+            researchStatus: "VERIFIED",
+            poolStatus: "VERIFIED",
+            leadStatus: "Verified",
+          })
+          .where(eq(crmLeads.leadCode, r.leadCode));
+        await safeSetCrmPipelineStatus({ leadCode: r.leadCode }, null);
+      }
+      if (r.promotedLeadId || r.leadCode) {
+        await db
+          .update(pipelineLeads)
+          .set({
+            researchStatus: "VERIFIED",
+            poolStatus: "VERIFIED",
+            pipelineStatus: null,
+            archivedForAgent: true,
+            updatedAt: now,
+          })
+          .where(
+            r.promotedLeadId && r.leadCode
+              ? or(eq(pipelineLeads.id, r.promotedLeadId), eq(pipelineLeads.leadCode, r.leadCode))
+              : r.promotedLeadId
+                ? eq(pipelineLeads.id, r.promotedLeadId)
+                : eq(pipelineLeads.leadCode, r.leadCode!),
+          );
+      }
+
+      promoted.push({
+        researchId: r.id,
+        leadId: r.promotedLeadId ?? r.id,
+        leadCode: code,
+        title: r.title,
+        assignedAgentId: r.assignedAgentId ?? null,
+        targetStatus: "VERIFIED",
+      });
+    } catch (e) {
+      const reason = e instanceof Error ? e.message.slice(0, 180) : "verify failed";
+      skipped.push({ researchId: r.id, title: r.title, reason });
+    }
+  }
+
+  return { promoted, skipped };
+}
+
+/**
+ * Step 3 -> Step 4: "Send to Ready To Assign"
+ * Moves rows from `Verified Leads` into the `Ready To Assign` queue tab
+ * (`research_status = 'READY_TO_ASSIGN'`) and materializes/updates the lead in
+ * `leads` and `pipeline_leads` as `READY_TO_ASSIGN` (unassigned, ready to be
+ * picked up by Automation / Cron).
+ */
+export async function sendLeadsToReadyToAssign(ids: number[], actorId: string): Promise<PromotionResult> {
+  const promoted: PromotionResult["promoted"] = [];
+  const skipped: PromotionResult["skipped"] = [];
+  const targets = [...new Set(ids.filter((n) => Number.isInteger(n) && n > 0))];
+  if (targets.length === 0) return { promoted, skipped };
+
   const staged = await db
     .select()
     .from(researchLeads)
@@ -287,183 +367,804 @@ export async function promoteResearchLeads(ids: number[], actorId: string): Prom
     .orderBy(researchLeads.id);
   if (staged.length === 0) return { promoted, skipped };
 
-  const byId = new Map(staged.map((r) => [r.id, r]));
-  // Rows already sent stay in the queue tagged SENT — re-sending them would
-  // mint a duplicate live lead, so they are refused up front.
-  const promotable = staged.filter((r) => r.researchStatus !== "SENT");
+  const allNiches = await db.select({ id: niches.id, name: niches.name, slug: niches.slug }).from(niches);
+  const resolveNicheId = (cat: string | null): number | null => {
+    if (!cat) return allNiches[0]?.id ?? null;
+    const needle = cat.trim().toLowerCase();
+    const match = allNiches.find((n) => n.name.toLowerCase() === needle || n.slug.toLowerCase() === needle);
+    return match?.id ?? allNiches[0]?.id ?? null;
+  };
+
+  const now = new Date();
+
   for (const r of staged) {
-    if (r.researchStatus === "SENT") skipped.push({ researchId: r.id, title: r.title, reason: "already sent to SYS" });
-  }
-  if (promotable.length === 0) return { promoted, skipped };
-  const stagedLive = promotable;
-  const found = stagedLive.map((r) => r.id);
-  void found;
-  const missing = targets.filter((id) => !byId.has(id));
-  for (const id of missing) skipped.push({ researchId: id, title: "(not found)", reason: "no longer in the research queue" });
-
-  // A researcher-supplied code is honoured only if it is still free; anything
-  // else gets minted from the new row id in the UPDATE below. ONE lookup for the
-  // whole batch rather than one per row.
-  const wanted = stagedLive.map((r) => r.leadCode?.trim()).filter((v): v is string => Boolean(v));
-  const taken = new Set<string>();
-  if (wanted.length) {
-    const dupes = await db
-      .select({ code: crmLeads.leadCode })
-      .from(crmLeads)
-      .where(inArray(crmLeads.leadCode, wanted));
-    for (const d of dupes) taken.add(d.code);
-  }
-
-  try {
-    /* ---- 1 round-trip: insert the whole batch ---- */
-    const inserted = await db
-      .insert(crmLeads)
-      .values(
-        stagedLive.map((r) => ({
-          // Placeholder that cannot collide; the real code is set below from the id.
-          leadCode: `TMP-${crypto.randomUUID()}`,
-          cityKeyword: r.cityKeyword,
-          gmapLink: r.gmapLink,
-          title: r.title,
-          rating: r.rating ?? "0",
-          reviews: r.reviews ?? 0,
-          nicheOrCategory: r.nicheOrCategory,
-          opensAt: r.opensAt,
-          mobileNo: r.mobileNo,
-          websiteStatus: r.websiteStatus,
-          website: r.website,
-          statusService: r.statusService,
-          // The workflow contract: a freshly promoted lead is always "New".
-          callStatus: "New",
-          leadStatus: "New",
-          pipelineStatus: "New",
-          poolStatus: r.assignedAgentId ? "assigned" : "open",
-          leadCloseAmount: r.leadCloseAmount ?? "0",
-          assignedAgentId: r.assignedAgentId ?? null,
-        })),
-      )
-      .returning({ id: crmLeads.id, title: crmLeads.title });
-
-    const newIds = inserted.map((r) => r.id);
-
-    /* ---- 1 round-trip: mint lead_code from the row id ---- */
-    // Set-based instead of per-row: a 50-lead promotion costs 3 round-trips
-    // total rather than ~200, which at ~165 ms per ap-southeast-1 round trip is
-    // the difference between a second and half a minute.
-    let coded: Array<{ id: number; leadCode: string; title: string }> = [];
     try {
-      coded = await db
-        .update(crmLeads)
-        .set({ leadCode: sql`'LD-' || lpad(${crmLeads.id}::text, 5, '0')` })
-        .where(inArray(crmLeads.id, newIds))
-        .returning({ id: crmLeads.id, leadCode: crmLeads.leadCode, title: crmLeads.title });
-    } catch {
-      // A legacy row already holds one of those codes — fall back to a suffix
-      // that is unique by construction rather than failing the whole batch.
-      coded = await db
-        .update(crmLeads)
-        .set({ leadCode: sql`'LD-' || lpad(${crmLeads.id}::text, 5, '0') || '-' || substr(md5(${crmLeads.id}::text), 1, 4)` })
-        .where(inArray(crmLeads.id, newIds))
-        .returning({ id: crmLeads.id, leadCode: crmLeads.leadCode, title: crmLeads.title });
-    }
+      const nicheId = resolveNicheId(r.nicheOrCategory);
+      const cleanPhone = (r.mobileNo ?? "").replace(/[^0-9]/g, "");
+      const normPhone = r.normalizedPhone ?? (cleanPhone.length >= 10 ? `+91${cleanPhone.slice(-10)}` : null);
+      const existingCode = r.leadCode?.trim() || null;
 
-    // Re-apply any researcher-supplied codes that were still free.
-    const keep = stagedLive.filter((r) => r.leadCode?.trim() && !taken.has(r.leadCode.trim()));
-    if (keep.length) {
-      for (const r of keep) {
-        const match = coded.find((c) => c.title === r.title);
-        if (!match) continue;
-        await db.update(crmLeads).set({ leadCode: r.leadCode!.trim() }).where(eq(crmLeads.id, match.id));
-        match.leadCode = r.leadCode!.trim();
-      }
-    }
+      const [existingCrm] = existingCode
+        ? await db.select().from(crmLeads).where(eq(crmLeads.leadCode, existingCode)).limit(1)
+        : [];
 
-    const researchIdByLeadTitle = new Map(stagedLive.map((r) => [r.title, r.id]));
-    for (const c of coded) {
-      promoted.push({
-        researchId: researchIdByLeadTitle.get(c.title) ?? 0,
-        leadId: c.id,
-        leadCode: c.leadCode,
-        title: c.title,
-      });
-    }
+      const [existingPipeline] =
+        r.promotedLeadId || existingCode
+          ? await db
+              .select()
+              .from(pipelineLeads)
+              .where(
+                r.promotedLeadId && existingCode
+                  ? or(eq(pipelineLeads.id, r.promotedLeadId), eq(pipelineLeads.leadCode, existingCode))
+                  : r.promotedLeadId
+                    ? eq(pipelineLeads.id, r.promotedLeadId)
+                    : eq(pipelineLeads.leadCode, existingCode!),
+              )
+              .limit(1)
+          : [];
 
-    /* ---- mirror into the Lead Pipeline board (1 round-trip) ----
-       The Leadsheet reads the strict `leads` table while the Lead Pipeline board
-       reads `pipeline_leads`. Writing only to `leads` is exactly why promoted
-       leads used to appear in the Leadsheet but never on the board.
-       pipeline_leads is a superset of the 18 strict columns, so every field maps
-       across; its two NOT NULL workflow columns (business_name, phone) are filled
-       from title and mobile_no. Both rows carry the same lead_code, which is the
-       key the status mirror uses to keep them in step afterwards.
-       One INSERT ... SELECT over a parameterized (research id, lead_code) tuple
-       list, so a 50-lead promotion still costs a single round-trip. */
-    if (promoted.length) {
-      const tuples = promoted.map((pr) => sql`(${pr.researchId}::int, ${pr.leadCode}::text)`);
-      try {
-        await db.execute(sql`
-          INSERT INTO "pipeline_leads" (
-            "lead_code", "business_name", "contact_name", "title", "phone", "mobile_no", "phone_normalized",
-            "city_keyword", "city", "gmap_link", "opens_at", "website_status", "website", "website_url",
-            "service_status", "status_service", "call_status", "lead_status", "lead_close_amount",
-            "status", "assigned_agent_id", "rating", "reviews", "reviews_count", "niche_category"
-          )
-          SELECT
-            c."lead_code", r."title", r."title", r."title", coalesce(r."mobile_no", ''), r."mobile_no", r."normalized_phone",
-            r."city_keyword", r."city_keyword", r."gmap_link", r."opens_at", r."website_status", r."website", r."website",
-            r."status_service", r."status_service", 'New', 'New', coalesce(r."lead_close_amount", 0),
-            'NEW', r."assigned_agent_id"::uuid, r."rating", coalesce(r."reviews", 0), coalesce(r."reviews", 0), r."niche_or_category"
-          FROM (VALUES ${sql.join(tuples, sql`, `)}) AS m("rid", "code")
-          JOIN "research_leads" r ON r."id" = m."rid"
-          JOIN "leads" c ON c."lead_code" = m."code"
-          WHERE NOT EXISTS (SELECT 1 FROM "pipeline_leads" p WHERE p."lead_code" = c."lead_code")
-        `);
-      } catch (e) {
-        // The Leadsheet rows are already committed, so a board-mirror failure must
-        // not report the whole promotion as failed — surface it per row instead.
-        const reason = e instanceof Error ? e.message.slice(0, 140) : "unknown";
-        console.error("[research] pipeline mirror failed:", reason);
-        for (const pr of promoted) {
-          skipped.push({ researchId: pr.researchId, title: pr.title, reason: `In the Leadsheet, but the Lead Pipeline mirror failed: ${reason}` });
+      let finalLeadCode = existingCode ?? existingPipeline?.leadCode ?? existingCrm?.leadCode ?? null;
+      let crmLeadId = existingCrm?.id ?? null;
+
+      if (existingCrm) {
+        await db
+          .update(crmLeads)
+          .set({
+            cityKeyword: r.cityKeyword,
+            gmapLink: r.gmapLink,
+            title: r.title,
+            rating: r.rating ?? "0",
+            reviews: r.reviews ?? 0,
+            nicheOrCategory: r.nicheOrCategory,
+            opensAt: r.opensAt,
+            mobileNo: r.mobileNo,
+            websiteStatus: r.websiteStatus,
+            website: r.website,
+            statusService: r.statusService,
+            callStatus: "Pending",
+            leadStatus: "Ready To Assign",
+            researchStatus: "READY_TO_ASSIGN",
+            poolStatus: "READY_TO_ASSIGN",
+            leadCloseAmount: r.leadCloseAmount ?? "0",
+            assignedAgentId: null,
+            returnedFromPipelineAt: null,
+            returnedBy: null,
+          })
+          .where(eq(crmLeads.id, existingCrm.id));
+        await safeSetCrmPipelineStatus({ id: existingCrm.id }, "Ready To Assign");
+      } else {
+        const provisionalCode = finalLeadCode ?? `TMP-${crypto.randomUUID()}`;
+        const [insertedCrm] = await db
+          .insert(crmLeads)
+          .values({
+            leadCode: provisionalCode,
+            cityKeyword: r.cityKeyword,
+            gmapLink: r.gmapLink,
+            title: r.title,
+            rating: r.rating ?? "0",
+            reviews: r.reviews ?? 0,
+            nicheOrCategory: r.nicheOrCategory,
+            opensAt: r.opensAt,
+            mobileNo: r.mobileNo,
+            websiteStatus: r.websiteStatus,
+            website: r.website,
+            statusService: r.statusService,
+            callStatus: "Pending",
+            leadStatus: "Ready To Assign",
+            researchStatus: "READY_TO_ASSIGN",
+            poolStatus: "READY_TO_ASSIGN",
+            leadCloseAmount: r.leadCloseAmount ?? "0",
+            assignedAgentId: null,
+            returnedFromPipelineAt: null,
+            returnedBy: null,
+          })
+          .returning({ id: crmLeads.id });
+
+        crmLeadId = insertedCrm!.id;
+        if (!finalLeadCode) {
+          finalLeadCode = `LD-${String(crmLeadId).padStart(5, "0")}`;
+          try {
+            await db.update(crmLeads).set({ leadCode: finalLeadCode }).where(eq(crmLeads.id, crmLeadId));
+          } catch {
+            finalLeadCode = `LD-${String(crmLeadId).padStart(5, "0")}-${String(Date.now()).slice(-4)}`;
+            await db.update(crmLeads).set({ leadCode: finalLeadCode }).where(eq(crmLeads.id, crmLeadId));
+          }
         }
+        await safeSetCrmPipelineStatus({ id: crmLeadId }, "Ready To Assign");
       }
-    }
 
-
-    /* ---- 1 round-trip: tag the promoted rows SENT, keep them in the queue ----
-       The workspace shows SENT rows with a "sent · lead #id" pill; they can be
-       returned to research from the Lead Pipeline (bulk bar or row action),
-       which re-tags them RETURN_TO_RESEARCH_AND_ASSIGN_TO_SYS. Runs AFTER the
-       mirror, which joins research_leads to copy fields across. */
-    if (promoted.length) {
-      const pairs = promoted.filter((p) => p.researchId > 0).map((p) => sql`(${p.researchId}::int, ${p.leadId}::int)`);
-      if (pairs.length) {
-        await db.execute(sql`
-          UPDATE "research_leads" r
-          SET "research_status" = 'SENT', "promoted_lead_id" = v.lead_id, "updated_at" = now()
-          FROM (VALUES ${sql.join(pairs, sql`, `)}) AS v(research_id, lead_id)
-          WHERE r."id" = v.research_id
-        `);
+      let pipelineLeadId = existingPipeline?.id ?? null;
+      if (existingPipeline) {
+        await db
+          .update(pipelineLeads)
+          .set({
+            leadCode: finalLeadCode,
+            nicheId: nicheId ?? existingPipeline.nicheId,
+            businessName: r.title,
+            contactName: existingPipeline.contactName ?? r.title,
+            title: r.title,
+            phone: r.mobileNo ?? existingPipeline.phone ?? "",
+            mobileNo: r.mobileNo ?? existingPipeline.mobileNo,
+            phoneNormalized: normPhone ?? existingPipeline.phoneNormalized,
+            cityKeyword: r.cityKeyword,
+            city: r.cityKeyword ?? existingPipeline.city,
+            gmapLink: r.gmapLink,
+            opensAt: r.opensAt,
+            websiteStatus: r.websiteStatus,
+            website: r.website,
+            websiteUrl: r.website,
+            serviceStatus: r.statusService,
+            statusService: r.statusService,
+            rating: r.rating ?? "0",
+            reviews: r.reviews ?? 0,
+            reviewsCount: r.reviews ?? 0,
+            nicheCategory: r.nicheOrCategory,
+            leadCloseAmount: r.leadCloseAmount ?? "0",
+            callStatus: "Pending",
+            leadStatus: "Ready To Assign",
+            pipelineStatus: "Ready To Assign",
+            status: "NEW",
+            researchStatus: "READY_TO_ASSIGN",
+            poolStatus: "READY_TO_ASSIGN",
+            assignedAgentId: null,
+            assignedAt: null,
+            archivedForAgent: false,
+            unassignReason: null,
+            returnedFromPipelineAt: null,
+            returnedBy: null,
+            updatedAt: now,
+          })
+          .where(eq(pipelineLeads.id, existingPipeline.id));
+      } else {
+        const [insertedPl] = await db
+          .insert(pipelineLeads)
+          .values({
+            leadCode: finalLeadCode,
+            nicheId,
+            businessName: r.title,
+            contactName: r.title,
+            title: r.title,
+            phone: r.mobileNo ?? "",
+            mobileNo: r.mobileNo,
+            phoneNormalized: normPhone,
+            cityKeyword: r.cityKeyword,
+            city: r.cityKeyword,
+            gmapLink: r.gmapLink,
+            opensAt: r.opensAt,
+            websiteStatus: r.websiteStatus,
+            website: r.website,
+            websiteUrl: r.website,
+            serviceStatus: r.statusService,
+            statusService: r.statusService,
+            rating: r.rating ?? "0",
+            reviews: r.reviews ?? 0,
+            reviewsCount: r.reviews ?? 0,
+            nicheCategory: r.nicheOrCategory,
+            leadCloseAmount: r.leadCloseAmount ?? "0",
+            callStatus: "Pending",
+            leadStatus: "Ready To Assign",
+            pipelineStatus: "Ready To Assign",
+            status: "NEW",
+            researchStatus: "READY_TO_ASSIGN",
+            poolStatus: "READY_TO_ASSIGN",
+            assignedAgentId: null,
+            assignedAt: null,
+            archivedForAgent: false,
+            unassignReason: null,
+            returnedFromPipelineAt: null,
+            returnedBy: null,
+            batchId: "READY_TO_ASSIGN",
+            updatedAt: now,
+          })
+          .returning({ id: pipelineLeads.id });
+        pipelineLeadId = insertedPl!.id;
       }
-    }
 
-  } catch (e) {
-    // Nothing was committed for the batch — report every row as skipped so the
-    // caller sees a truthful result instead of a silent no-op.
-    const reason = e instanceof Error ? e.message.slice(0, 180) : "insert failed";
-    for (const r of stagedLive) skipped.push({ researchId: r.id, title: r.title, reason });
+      const effectiveLeadId = pipelineLeadId ?? crmLeadId ?? 0;
+
+      await db
+        .update(researchLeads)
+        .set({
+          leadCode: finalLeadCode,
+          researchStatus: "READY_TO_ASSIGN",
+          poolStatus: "READY_TO_ASSIGN",
+          callStatus: "Pending",
+          leadStatus: "Ready To Assign",
+          promotedLeadId: effectiveLeadId,
+          promotedAt: now,
+          researchedBy: actorId,
+          updatedAt: now,
+        })
+        .where(eq(researchLeads.id, r.id));
+
+      promoted.push({
+        researchId: r.id,
+        leadId: effectiveLeadId,
+        leadCode: finalLeadCode ?? `LD-${effectiveLeadId}`,
+        title: r.title,
+        assignedAgentId: r.assignedAgentId ?? null,
+        targetStatus: "READY_TO_ASSIGN",
+      });
+    } catch (e) {
+      const reason = e instanceof Error ? e.message.slice(0, 180) : "move to Ready To Assign failed";
+      skipped.push({ researchId: r.id, title: r.title, reason });
+    }
   }
 
-  void actorId;
   return { promoted, skipped };
 }
 
-/** Active agents for the "pre-select an assigned_agent_id" dropdown. */
-export async function assignableAgents() {
-  return db
-    .select({ id: users.id, name: users.name, role: users.role, email: users.email })
+/**
+ * Promotes staging rows (or Ready To Assign rows) into active agent work (`SENT`)
+ * or into the requested target stage (`VERIFIED` | `READY_TO_ASSIGN` | `SENT`).
+ */
+export async function promoteResearchLeads(
+  ids: number[],
+  actorId: string,
+  opts?: {
+    assignedAgentId?: string | null;
+    forceVerify?: boolean;
+    targetStage?: "VERIFIED" | "READY_TO_ASSIGN" | "SENT";
+  },
+): Promise<PromotionResult> {
+  const stage = opts?.targetStage ?? "READY_TO_ASSIGN";
+  if (stage === "VERIFIED") {
+    return sendLeadsToVerified(ids, actorId);
+  }
+  if (stage === "READY_TO_ASSIGN" && !opts?.assignedAgentId) {
+    return sendLeadsToReadyToAssign(ids, actorId);
+  }
+
+  // Direct assignment to an agent from Ready To Assign
+  const readyRes = await sendLeadsToReadyToAssign(ids, actorId);
+  const now = new Date();
+  const agentUuid =
+    opts?.assignedAgentId && UUID_RE.test(opts.assignedAgentId.trim()) ? opts.assignedAgentId.trim() : null;
+
+  if (agentUuid && readyRes.promoted.length > 0) {
+    for (const p of readyRes.promoted) {
+      await db
+        .update(researchLeads)
+        .set({
+          assignedAgentId: agentUuid,
+          researchStatus: "SENT",
+          poolStatus: "assigned",
+          callStatus: "New",
+          leadStatus: "New",
+          updatedAt: now,
+        })
+        .where(eq(researchLeads.id, p.researchId));
+
+      await db
+        .update(pipelineLeads)
+        .set({
+          assignedAgentId: agentUuid,
+          assignedAt: now,
+          status: "NEW",
+          callStatus: "New",
+          leadStatus: "New",
+          pipelineStatus: "New",
+          researchStatus: "SENT",
+          poolStatus: "assigned",
+          archivedForAgent: false,
+          updatedAt: now,
+        })
+        .where(eq(pipelineLeads.id, p.leadId));
+
+      await db
+        .update(crmLeads)
+        .set({
+          assignedAgentId: agentUuid,
+          assignedAt: now,
+          callStatus: "New",
+          leadStatus: "New",
+          researchStatus: "SENT",
+          poolStatus: "assigned",
+        })
+        .where(eq(crmLeads.leadCode, p.leadCode));
+      await safeSetCrmPipelineStatus({ leadCode: p.leadCode }, "New");
+      p.assignedAgentId = agentUuid;
+      p.targetStatus = "SENT";
+    }
+  }
+
+  return readyRes;
+}
+
+/**
+ * Automatically routes leads marked as `Lost Lead` into Research and Assign to SYS
+ * under the dedicated `Lost Leads` tab (`research_status = 'LOST_LEAD'`).
+ */
+export async function routeLeadsToLostTab(input: {
+  pipelineIds?: number[];
+  crmIds?: number[];
+  leadCodes?: string[];
+  actorId: string;
+  actorLabel: string;
+  reason?: string;
+}): Promise<Array<{ leadId: number; leadCode: string; title: string; researchId: number }>> {
+  const now = new Date();
+  const reason = (input.reason ?? "Marked as Lost Lead").trim().slice(0, 300);
+  const routed: Array<{ leadId: number; leadCode: string; title: string; researchId: number }> = [];
+
+  const pIds = [...new Set((input.pipelineIds ?? []).filter((n) => Number.isInteger(n) && n > 0))];
+  const cIds = [...new Set((input.crmIds ?? []).filter((n) => Number.isInteger(n) && n > 0))];
+  const codes = [...new Set((input.leadCodes ?? []).map((c) => c.trim()).filter(Boolean))];
+
+  // 1. Load matching pipeline_leads rows
+  const plRows =
+    pIds.length || codes.length
+      ? await db
+          .select()
+          .from(pipelineLeads)
+          .where(
+            pIds.length && codes.length
+              ? or(inArray(pipelineLeads.id, pIds), inArray(pipelineLeads.leadCode, codes))
+              : pIds.length
+                ? inArray(pipelineLeads.id, pIds)
+                : inArray(pipelineLeads.leadCode, codes),
+          )
+      : [];
+
+  const handledCodes = new Set<string>();
+
+  for (const pl of plRows) {
+    const code = pl.leadCode?.trim() || `LEAD-${String(pl.id).padStart(6, "0")}`;
+    handledCodes.add(code);
+
+    await db
+      .update(pipelineLeads)
+      .set({
+        leadCode: code,
+        status: "LOST",
+        leadStatus: "Lost Lead",
+        pipelineStatus: null,
+        callStatus: "Lost Lead",
+        researchStatus: "LOST_LEAD",
+        poolStatus: "LOST_LEAD",
+        assignedAgentId: null,
+        assignedAt: null,
+        accessUnlocked: false,
+        archivedForAgent: true,
+        unassignReason: "LOST_LEAD",
+        returnedFromPipelineAt: now,
+        returnedBy: input.actorLabel,
+        updatedAt: now,
+      })
+      .where(eq(pipelineLeads.id, pl.id));
+
+    await db
+      .update(crmLeads)
+      .set({
+        leadStatus: "Lost Lead",
+        callStatus: "Lost Lead",
+        researchStatus: "LOST_LEAD",
+        poolStatus: "LOST_LEAD",
+        assignedAgentId: null,
+        returnedFromPipelineAt: now,
+        returnedBy: input.actorLabel,
+      })
+      .where(eq(crmLeads.leadCode, code));
+    await safeSetCrmPipelineStatus({ leadCode: code }, null);
+
+    const [existingStaged] = await db
+      .select({ id: researchLeads.id })
+      .from(researchLeads)
+      .where(or(eq(researchLeads.leadCode, code), eq(researchLeads.promotedLeadId, pl.id)))
+      .limit(1);
+
+    let researchId = existingStaged?.id ?? 0;
+    if (existingStaged) {
+      await db
+        .update(researchLeads)
+        .set({
+          leadCode: code,
+          title: pl.businessName || pl.title || "Untitled lead",
+          cityKeyword: pl.cityKeyword ?? pl.city ?? null,
+          gmapLink: pl.gmapLink ?? null,
+          rating: pl.rating ?? "0",
+          reviews: pl.reviews || pl.reviewsCount || 0,
+          nicheOrCategory: pl.nicheCategory ?? null,
+          opensAt: pl.opensAt ?? null,
+          mobileNo: pl.mobileNo ?? pl.phone ?? null,
+          websiteStatus: pl.websiteStatus ?? null,
+          website: pl.website ?? pl.websiteUrl ?? null,
+          statusService: pl.statusService ?? pl.serviceStatus ?? null,
+          callStatus: "Lost Lead",
+          leadStatus: "Lost Lead",
+          assignedAgentId: null,
+          researchStatus: "LOST_LEAD",
+          poolStatus: "LOST_LEAD",
+          returnedFromPipelineAt: now,
+          returnedBy: input.actorLabel,
+          researchNotes: reason,
+          researchedBy: input.actorId,
+          promotedLeadId: pl.id,
+          updatedAt: now,
+        })
+        .where(eq(researchLeads.id, existingStaged.id));
+    } else {
+      const [created] = await db
+        .insert(researchLeads)
+        .values({
+          leadCode: code,
+          title: pl.businessName || pl.title || "Untitled lead",
+          cityKeyword: pl.cityKeyword ?? pl.city ?? null,
+          gmapLink: pl.gmapLink ?? null,
+          rating: pl.rating ?? "0",
+          reviews: pl.reviews || pl.reviewsCount || 0,
+          nicheOrCategory: pl.nicheCategory ?? null,
+          opensAt: pl.opensAt ?? null,
+          mobileNo: pl.mobileNo ?? pl.phone ?? null,
+          websiteStatus: pl.websiteStatus ?? null,
+          website: pl.website ?? pl.websiteUrl ?? null,
+          statusService: pl.statusService ?? pl.serviceStatus ?? null,
+          callStatus: "Lost Lead",
+          leadStatus: "Lost Lead",
+          leadCloseAmount: pl.leadCloseAmount ?? pl.dealAmount ?? "0",
+          assignedAgentId: null,
+          researchStatus: "LOST_LEAD",
+          poolStatus: "LOST_LEAD",
+          returnedFromPipelineAt: now,
+          returnedBy: input.actorLabel,
+          researchNotes: reason,
+          source: "FIND_LEAD",
+          researchedBy: input.actorId,
+          promotedLeadId: pl.id,
+          updatedAt: now,
+        })
+        .returning({ id: researchLeads.id });
+      researchId = created?.id ?? 0;
+    }
+
+    routed.push({ leadId: pl.id, leadCode: code, title: pl.businessName || pl.title || "", researchId });
+  }
+
+  // 2. Also handle crmLeads rows passed by id or code that were not in plRows
+  if (cIds.length || codes.length) {
+    const crmRows = await db
+      .select()
+      .from(crmLeads)
+      .where(
+        cIds.length && codes.length
+          ? or(inArray(crmLeads.id, cIds), inArray(crmLeads.leadCode, codes))
+          : cIds.length
+            ? inArray(crmLeads.id, cIds)
+            : inArray(crmLeads.leadCode, codes),
+      );
+
+    for (const c of crmRows) {
+      if (handledCodes.has(c.leadCode)) continue;
+      handledCodes.add(c.leadCode);
+
+      await db
+        .update(crmLeads)
+        .set({
+          leadStatus: "Lost Lead",
+          callStatus: "Lost Lead",
+          researchStatus: "LOST_LEAD",
+          poolStatus: "LOST_LEAD",
+          assignedAgentId: null,
+          returnedFromPipelineAt: now,
+          returnedBy: input.actorLabel,
+        })
+        .where(eq(crmLeads.id, c.id));
+      await safeSetCrmPipelineStatus({ id: c.id }, null);
+
+      await db
+        .update(pipelineLeads)
+        .set({
+          status: "LOST",
+          leadStatus: "Lost Lead",
+          pipelineStatus: null,
+          callStatus: "Lost Lead",
+          researchStatus: "LOST_LEAD",
+          poolStatus: "LOST_LEAD",
+          assignedAgentId: null,
+          assignedAt: null,
+          accessUnlocked: false,
+          archivedForAgent: true,
+          unassignReason: "LOST_LEAD",
+          returnedFromPipelineAt: now,
+          returnedBy: input.actorLabel,
+          updatedAt: now,
+        })
+        .where(eq(pipelineLeads.leadCode, c.leadCode));
+
+      const [existingStaged] = await db
+        .select({ id: researchLeads.id })
+        .from(researchLeads)
+        .where(eq(researchLeads.leadCode, c.leadCode))
+        .limit(1);
+
+      let researchId = existingStaged?.id ?? 0;
+      if (existingStaged) {
+        await db
+          .update(researchLeads)
+          .set({
+            assignedAgentId: null,
+            callStatus: "Lost Lead",
+            leadStatus: "Lost Lead",
+            researchStatus: "LOST_LEAD",
+            poolStatus: "LOST_LEAD",
+            returnedFromPipelineAt: now,
+            returnedBy: input.actorLabel,
+            researchNotes: reason,
+            researchedBy: input.actorId,
+            updatedAt: now,
+          })
+          .where(eq(researchLeads.id, existingStaged.id));
+      } else {
+        const [created] = await db
+          .insert(researchLeads)
+          .values({
+            leadCode: c.leadCode,
+            cityKeyword: c.cityKeyword,
+            gmapLink: c.gmapLink,
+            title: c.title,
+            rating: c.rating ?? "0",
+            reviews: c.reviews ?? 0,
+            nicheOrCategory: c.nicheOrCategory,
+            opensAt: c.opensAt,
+            mobileNo: c.mobileNo,
+            websiteStatus: c.websiteStatus,
+            website: c.website,
+            statusService: c.statusService,
+            callStatus: "Lost Lead",
+            leadStatus: "Lost Lead",
+            leadCloseAmount: c.leadCloseAmount ?? "0",
+            assignedAgentId: null,
+            researchStatus: "LOST_LEAD",
+            poolStatus: "LOST_LEAD",
+            returnedFromPipelineAt: now,
+            returnedBy: input.actorLabel,
+            researchNotes: reason,
+            source: "FIND_LEAD",
+            researchedBy: input.actorId,
+            updatedAt: now,
+          })
+          .returning({ id: researchLeads.id });
+        researchId = created?.id ?? 0;
+      }
+
+      routed.push({ leadId: c.id, leadCode: c.leadCode, title: c.title, researchId });
+    }
+  }
+
+  return routed;
+}
+
+/** Default Per Day Lead Limit when Admin has not set a custom limit (Agents & HR -> Agent Slabs & Quotas). */
+export const DEFAULT_PER_DAY_LIMIT = 40;
+
+/** Effective Per Day Lead Limit: daily_lead_limit wins, legacy quota fallback, default 40. 0 = paused. */
+export function effectivePerDayLimit(agent: { dailyLeadLimit?: number | null; dailyLeadQuota?: number | null }): number {
+  const raw = agent.dailyLeadLimit ?? agent.dailyLeadQuota;
+  if (raw === null || raw === undefined) return DEFAULT_PER_DAY_LIMIT;
+  return Math.max(0, Math.floor(Number(raw) || 0));
+}
+
+export type AssignableAgent = {
+  id: string;
+  name: string;
+  role: string;
+  email: string;
+  perDayLimit: number;
+  untouchedNew: number;
+  remainingCapacity: number;
+};
+
+/** Active agents with live Per Day Lead Limit / untouched NEW count / remaining capacity. */
+export async function assignableAgents(): Promise<AssignableAgent[]> {
+  const rows = await db
+    .select({
+      id: users.id,
+      name: users.name,
+      role: users.role,
+      email: users.email,
+      dailyLeadLimit: users.dailyLeadLimit,
+      dailyLeadQuota: users.dailyLeadQuota,
+      untouchedNew: sql<number>`(select count(*)::int from "pipeline_leads" pl where pl."assigned_agent_id" = "users"."id" and pl."status" = 'NEW')`,
+    })
     .from(users)
     .where(sql`${users.isActive} = true and ${users.role} in ('AGENT', 'MANAGER', 'HR', 'ADMIN')`)
     .orderBy(users.name)
     .limit(300);
+  return rows.map((r) => {
+    const perDayLimit = effectivePerDayLimit(r);
+    const untouchedNew = Number(r.untouchedNew ?? 0);
+    return {
+      id: r.id,
+      name: r.name,
+      role: r.role,
+      email: r.email,
+      perDayLimit,
+      untouchedNew,
+      remainingCapacity: Math.max(0, perDayLimit - untouchedNew),
+    };
+  });
+}
+
+/**
+ * Bulk re-routing from Verified Leads: moves selected leads back to
+ * Fresh Upload Leads (FRESH) or Return to Research and Assign (RETURNED).
+ */
+export async function sendLeadsToFreshOrReturned(
+  ids: number[],
+  actor: { id: string; label: string },
+  target: "FRESH" | "RETURNED",
+): Promise<PromotionResult> {
+  const promoted: PromotionResult["promoted"] = [];
+  const skipped: PromotionResult["skipped"] = [];
+  const targets = [...new Set(ids.filter((n) => Number.isInteger(n) && n > 0))];
+  if (targets.length === 0) return { promoted, skipped };
+  const staged = await db.select().from(researchLeads).where(inArray(researchLeads.id, targets)).orderBy(researchLeads.id);
+  const now = new Date();
+  for (const r of staged) {
+    try {
+      const isReturnedTarget = target === "RETURNED";
+      await db
+        .update(researchLeads)
+        .set({
+          researchStatus: target,
+          poolStatus: isReturnedTarget ? "RETURNED_TO_RESEARCH" : "pool",
+          assignedAgentId: null,
+          researchedBy: actor.id,
+          returnedFromPipelineAt: isReturnedTarget ? now : r.returnedFromPipelineAt,
+          returnedBy: isReturnedTarget ? actor.label : r.returnedBy,
+          updatedAt: now,
+        })
+        .where(eq(researchLeads.id, r.id));
+      if (r.leadCode) {
+        await db
+          .update(crmLeads)
+          .set({
+            researchStatus: target,
+            poolStatus: isReturnedTarget ? "RETURNED_TO_RESEARCH" : "open",
+            assignedAgentId: null,
+            leadStatus: isReturnedTarget ? "RETURNED" : "New",
+            ...(isReturnedTarget ? { returnedFromPipelineAt: now, returnedBy: actor.label } : {}),
+          })
+          .where(eq(crmLeads.leadCode, r.leadCode));
+        await safeSetCrmPipelineStatus({ leadCode: r.leadCode }, null);
+      }
+      if (r.promotedLeadId || r.leadCode) {
+        await db
+          .update(pipelineLeads)
+          .set({
+            researchStatus: target,
+            poolStatus: isReturnedTarget ? "RETURNED_TO_RESEARCH" : "open",
+            pipelineStatus: null,
+            assignedAgentId: null,
+            assignedAt: null,
+            archivedForAgent: true,
+            status: "ARCHIVED",
+            ...(isReturnedTarget
+              ? { leadStatus: "RETURNED", unassignReason: "RETURNED_TO_RESEARCH", returnedFromPipelineAt: now, returnedBy: actor.label }
+              : {}),
+            updatedAt: now,
+          })
+          .where(
+            r.promotedLeadId && r.leadCode
+              ? or(eq(pipelineLeads.id, r.promotedLeadId), eq(pipelineLeads.leadCode, r.leadCode))
+              : r.promotedLeadId
+                ? eq(pipelineLeads.id, r.promotedLeadId)
+                : eq(pipelineLeads.leadCode, r.leadCode!),
+          );
+      }
+      promoted.push({
+        researchId: r.id,
+        leadId: r.promotedLeadId ?? r.id,
+        leadCode: r.leadCode ?? `RSH-${r.id}`,
+        title: r.title,
+        assignedAgentId: null,
+        targetStatus: target,
+      });
+    } catch (e) {
+      skipped.push({ researchId: r.id, title: r.title, reason: e instanceof Error ? e.message.slice(0, 180) : "re-route failed" });
+    }
+  }
+  return { promoted, skipped };
+}
+
+export type ReadyAssignment = {
+  researchId: number;
+  leadId: number;
+  leadCode: string;
+  title: string;
+  agentId: string;
+  agentName: string;
+  assignedAt: string;
+};
+
+/**
+ * Assigns Ready To Assign leads to one specific agent, or randomly across
+ * eligible agents (Auto / Random Agent) respecting each agent's remaining
+ * daily capacity (Per Day Lead Limit - untouched NEW leads).
+ * Records the exact assigned_at timestamp on pipeline_leads (and leads).
+ */
+export async function assignReadyLeads(opts: {
+  researchIds: number[];
+  actor: { id: string; name: string; role: string };
+  agentId?: string | null;
+  random?: boolean;
+}): Promise<{ assignments: ReadyAssignment[]; skipped: Array<{ researchId: number; title: string; reason: string }> }> {
+  const assignments: ReadyAssignment[] = [];
+  const skipped: Array<{ researchId: number; title: string; reason: string }> = [];
+  const targets = [...new Set(opts.researchIds.filter((n) => Number.isInteger(n) && n > 0))];
+  if (targets.length === 0) return { assignments, skipped };
+
+  // Ensure the leads exist in pipeline_leads / leads in READY_TO_ASSIGN state.
+  await sendLeadsToReadyToAssign(targets, opts.actor.id);
+
+  const staged = await db.select().from(researchLeads).where(inArray(researchLeads.id, targets)).orderBy(researchLeads.id);
+  const agents = (await assignableAgents()).filter((a) => a.role === "AGENT");
+  const agentPool = opts.agentId ? agents.filter((a) => a.id === opts.agentId) : agents;
+  if (opts.agentId && agentPool.length === 0) {
+    for (const r of staged) skipped.push({ researchId: r.id, title: r.title, reason: "Selected agent is not an eligible active agent" });
+    return { assignments, skipped };
+  }
+  const remaining = new Map(agentPool.map((a) => [a.id, a.remainingCapacity]));
+  const now = new Date();
+
+  for (const r of staged) {
+    const eligible = agentPool.filter((a) => (remaining.get(a.id) ?? 0) > 0);
+    if (eligible.length === 0) {
+      skipped.push({ researchId: r.id, title: r.title, reason: "No eligible agent has remaining daily capacity" });
+      continue;
+    }
+    const chosen = opts.agentId
+      ? eligible[0]!
+      : eligible[Math.floor(Math.random() * eligible.length)]!;
+    remaining.set(chosen.id, (remaining.get(chosen.id) ?? 0) - 1);
+    const pipelineId = r.promotedLeadId ?? 0;
+    try {
+      if (pipelineId) {
+        await db
+          .update(pipelineLeads)
+          .set({
+            assignedAgentId: chosen.id,
+            assignedAt: now,
+            status: "NEW",
+            callStatus: "New",
+            leadStatus: "New",
+            pipelineStatus: "New",
+            researchStatus: "SENT",
+            poolStatus: "assigned",
+            archivedForAgent: false,
+            updatedAt: now,
+          })
+          .where(eq(pipelineLeads.id, pipelineId));
+      }
+      if (r.leadCode) {
+        await db
+          .update(crmLeads)
+          .set({ assignedAgentId: chosen.id, assignedAt: now, callStatus: "New", leadStatus: "New", researchStatus: "SENT", poolStatus: "assigned" })
+          .where(eq(crmLeads.leadCode, r.leadCode));
+        await safeSetCrmPipelineStatus({ leadCode: r.leadCode }, "New");
+        if (!pipelineId) {
+          await db
+            .update(pipelineLeads)
+            .set({ assignedAgentId: chosen.id, assignedAt: now, status: "NEW", callStatus: "New", leadStatus: "New", pipelineStatus: "New", researchStatus: "SENT", poolStatus: "assigned", archivedForAgent: false, updatedAt: now })
+            .where(eq(pipelineLeads.leadCode, r.leadCode));
+        }
+      }
+      await db
+        .update(researchLeads)
+        .set({ assignedAgentId: chosen.id, researchStatus: "SENT", poolStatus: "assigned", callStatus: "New", leadStatus: "New", updatedAt: now })
+        .where(eq(researchLeads.id, r.id));
+      assignments.push({
+        researchId: r.id,
+        leadId: pipelineId || r.id,
+        leadCode: r.leadCode ?? `RSH-${r.id}`,
+        title: r.title,
+        agentId: chosen.id,
+        agentName: chosen.name,
+        assignedAt: now.toISOString(),
+      });
+    } catch (e) {
+      skipped.push({ researchId: r.id, title: r.title, reason: e instanceof Error ? e.message.slice(0, 180) : "assignment failed" });
+    }
+  }
+  return { assignments, skipped };
 }

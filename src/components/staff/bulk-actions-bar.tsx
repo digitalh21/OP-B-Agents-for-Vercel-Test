@@ -33,6 +33,7 @@ export function BulkActionsBar({
   onFields,
   onDelete,
   canDelete = false,
+  canResearch = true,
 }: {
   selectedIds: number[];
   agents: Array<{ id: string; name: string; role: string }>;
@@ -47,6 +48,8 @@ export function BulkActionsBar({
   /** ADMIN-only bulk delete — the parent passes the wired action only for Admins */
   onDelete?: () => Promise<void>;
   canDelete?: boolean;
+  /** Management-only (Super Admin, Admin, Manager, Team Lead) */
+  canResearch?: boolean;
 }) {
   const [dialog, setDialog] = useState<BulkAction | null>(null);
   const [agentId, setAgentId] = useState("");
@@ -71,7 +74,6 @@ export function BulkActionsBar({
         toast.success(`${count} lead(s) returned to the Pool (status preserved)`);
       } else if (dialog === "research") {
         await onResearch();
-        toast.success(`${count} lead(s) returned to Research and Assign to SYS`);
       } else if (dialog === "delete") {
         if (!onDelete) throw new Error("Delete not permitted");
         await onDelete();
@@ -119,14 +121,16 @@ export function BulkActionsBar({
         <Button size="xs" variant="outline" onClick={() => setDialog("pool")}>
           <Shuffle className="h-3 w-3" /> Remove Assignment
         </Button>
-        <Button
-          size="xs"
-          variant="outline"
-          className="border-violet-300 bg-violet-50 text-violet-800"
-          onClick={() => setDialog("research")}
-        >
-          <FlaskConical className="h-3 w-3" /> Return to Research and Assign to SYS
-        </Button>
+        {canResearch ? (
+          <Button
+            size="xs"
+            variant="outline"
+            className="border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100"
+            onClick={() => setDialog("research")}
+          >
+            <FlaskConical className="h-3 w-3" /> Return to Research and Assign to SYS
+          </Button>
+        ) : null}
         <Button size="xs" variant="outline" onClick={() => setDialog("fields")}>
           <SlidersHorizontal className="h-3 w-3" /> Update Fields
         </Button>
@@ -251,6 +255,17 @@ export function BulkActionsBar({
               <p className="mt-0.5">
                 Assignment state and pipeline status are independent — these leads keep their current status
                 (e.g. “No Response”) but their <em>Assigned To</em> becomes <strong>Pool</strong>.
+              </p>
+            </div>
+          ) : null}
+
+          {dialog === "research" ? (
+            <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-[11px] text-amber-900">
+              <p className="font-bold">Return to Research and Assign to SYS</p>
+              <p className="mt-1">
+                Moves all <strong>{count}</strong> selected lead(s) out of the active Lead Pipeline, clears agent
+                assignment, sets <code className="font-mono">research_status = &apos;RETURNED&apos;</code>, and queues
+                them in the <strong>Return to Research and Assign to SYS</strong> tab for re-verification.
               </p>
             </div>
           ) : null}

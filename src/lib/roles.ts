@@ -11,6 +11,51 @@
 export const APP_ROLES = ["ADMIN", "MANAGER", "HR", "AGENT"] as const;
 export type AppRole = (typeof APP_ROLES)[number];
 
+/** Management roles permitted to trigger "Return to Research" / "Return to Research and Assign to SYS". */
+export const MANAGEMENT_ROLES = ["SUPER_ADMIN", "ADMIN", "MANAGER", "TEAM_LEAD"] as const;
+export type ManagementRole = (typeof MANAGEMENT_ROLES)[number];
+
+/**
+ * True ONLY for Management roles (`Super Admin`, `Admin`, `Manager`, `Team Lead`).
+ * Standard `Agent` / `Telecaller` (and non-management) roles always return false.
+ */
+export function isManagementRole(role: string | null | undefined, orgLevel?: string | null): boolean {
+  const norm = (v: string | null | undefined) =>
+    String(v ?? "")
+      .trim()
+      .toUpperCase()
+      .replace(/[\s\-]+/g, "_")
+      .replace(/__+/g, "_");
+  const r = norm(role);
+  const o = norm(orgLevel);
+  if (
+    r === "AGENT" ||
+    r === "TELECALLER" ||
+    r === "TELECALLER_AGENT" ||
+    r === "TELECALLERAGENT" ||
+    r === "TELE_AGENT" ||
+    r === "TELESALES_AGENT" ||
+    r === "SALES_AGENT"
+  ) {
+    return false;
+  }
+  return (
+    r === "SUPER_ADMIN" ||
+    r === "SUPERADMIN" ||
+    r === "SUPERUSER" ||
+    r === "ADMIN" ||
+    r === "MANAGER" ||
+    r === "FLOOR_MANAGER" ||
+    r === "TEAM_LEAD" ||
+    r === "TEAMLEAD" ||
+    r === "SUPERVISOR" ||
+    o === "SUPER_ADMIN" ||
+    o === "ADMIN" ||
+    o === "MANAGER" ||
+    o === "TEAM_LEAD"
+  );
+}
+
 /**
  * Parses a role list into canonical APP_ROLES order.
  *

@@ -6,7 +6,7 @@ import { audit, handleError, ok, parseIntOr } from "@/lib/api";
 import { asUserId, requireStaff } from "@/lib/auth";
 import { DEFAULT_PAGESIZE } from "@/lib/rbac";
 import { nicheOptions } from "@/lib/queries";
-import { applyToLead, getFieldPolicy, modeFor } from "@/lib/field-visibility";
+import { applyToLead, fieldRoleForUser, getFieldPolicy, modeFor } from "@/lib/field-visibility";
 import { ensureSeed } from "@/lib/seed";
 
 export const dynamic = "force-dynamic";
@@ -24,11 +24,30 @@ export async function GET(request: Request) {
     const agentId = asUserId(url.searchParams.get("agentId"));
     const q = (url.searchParams.get("q") ?? "").trim();
     const view = url.searchParams.get("view") ?? "table";
+    const assignedOnly = url.searchParams.get("assignedOnly") === "1";
     const sort = url.searchParams.get("sort") ?? "recent";
 
-    const filters = [];
+    const filters = [
+      sql`upper(coalesce(${leads.researchStatus}, '')) NOT IN ('RETURNED', 'RETURN_TO_RESEARCH_AND_ASSIGN_TO_SYS', 'LOST_LEAD', 'LOST', 'VERIFIED', 'READY_TO_ASSIGN', 'READY')`,
+      sql`upper(coalesce(${leads.poolStatus}, '')) NOT IN ('RETURNED_TO_RESEARCH', 'LOST_LEAD')`,
+      sql`${leads.status} <> 'LOST'`,
+      ...(status === "ARCHIVED"
+        ? [sql`(${leads.status} = 'ARCHIVED' or ${leads.archivedForAgent} = true)`]
+        : [eq(leads.archivedForAgent, false), sql`${leads.status} <> 'ARCHIVED'`]),
+    ];
     if (nicheId > 0) filters.push(eq(leads.nicheId, nicheId));
-    if (status && status !== "ALL") filters.push(status === "UNASSIGNED" ? sql`${leads.assignedAgentId} is null` : eq(leads.status, status));
+    if (status && status !== "ALL" && status !== "ARCHIVED") {
+      if (status === "UNASSIGNED") {
+        filters.push(sql`${leads.assignedAgentId} is null`);
+      } else if (status === "PENDING") {
+        filters.push(
+          sql`(${leads.status} = 'PENDING' or (${leads.status} = 'NEW' and (upper(coalesce(${leads.leadStatus}, '')) = 'PENDING' or upper(coalesce(${leads.callStatus}, '')) = 'PENDING')))`,
+        );
+      } else {
+        filters.push(eq(leads.status, status));
+      }
+    }
+    if (assignedOnly) filters.push(sql`${leads.assignedAgentId} is not null`);
     if (agentId) filters.push(eq(leads.assignedAgentId, agentId));
     if (q) {
       filters.push(
@@ -45,6 +64,7 @@ export async function GET(request: Request) {
           : [desc(leads.updatedAt), desc(leads.id)];
 
     const policy = await getFieldPolicy();
+    const fieldRole = await fieldRoleForUser(staff);
 
     const baseSelect = {
       id: leads.id,
@@ -69,6 +89,7 @@ export async function GET(request: Request) {
       nicheId: leads.nicheId,
       nicheName: sql<string>`coalesce(${niches.name}, 'Uncategorised')`,
       assignedAgentId: leads.assignedAgentId,
+      assignedAt: leads.assignedAt,
       agentName: users.name,
       accessUnlocked: leads.accessUnlocked,
       callCount: leads.callCount,
@@ -103,7 +124,7 @@ export async function GET(request: Request) {
     const [globalStats] = await db
       .select({
         total: sql<number>`count(*)::int`,
-        unassigned: sql<number>`count(*) filter (where ${leads.assignedAgentId} is null)::int`,
+        unassigned: sql<number>`(select count(*)::int from research_leads rl where upper(coalesce(rl.research_status, '')) in ('READY_TO_ASSIGN', 'READY'))`,
         closed: sql<number>`count(*) filter (where ${leads.status} = 'CLOSED')::int`,
         paymentPending: sql<number>`count(*) filter (where ${leads.status} = 'PAYMENT_APPROVAL')::int`,
         revenue: sql<number>`coalesce(sum(${leads.dealAmount}), 0)::float`,
@@ -136,10 +157,12 @@ export async function GET(request: Request) {
       );
 
     const projectedRows = rows.map((r) => ({
-      ...applyToLead(r as unknown as Record<string, unknown>, policy, staff.role),
+      ...applyToLead(r as unknown as Record<string, unknown>, policy, fieldRole),
       id: r.id,
       nicheId: r.nicheId,
       assignedAgentId: r.assignedAgentId,
+      assignedAt: r.assignedAt,
+      agentName: r.agentName,
       accessUnlocked: r.accessUnlocked,
       callCount: r.callCount,
       dealAmount: r.dealAmount,
@@ -165,8 +188,8 @@ export async function GET(request: Request) {
       view,
       fieldPolicy: Object.fromEntries(
         Object.keys(policy)
-          .filter((k) => modeFor(policy, k, staff.role) !== "VISIBLE")
-          .map((k) => [k, modeFor(policy, k, staff.role)]),
+          .filter((k) => modeFor(policy, k, fieldRole) !== "VISIBLE")
+          .map((k) => [k, modeFor(policy, k, fieldRole)]),
       ),
     });
   } catch (error) {

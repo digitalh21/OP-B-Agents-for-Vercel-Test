@@ -40,7 +40,7 @@ export const QUEUE_THEMES: Record<QueueKey, QueueTheme> = {
   corrections: {
     tab: "border-amber-300 bg-amber-50 text-amber-800",
     ring: "ring-2 ring-amber-500",
-    badge: "bg-amber-500 text-white",
+    badge: "bg-amber-600 text-white",
     tag: "border-amber-300 bg-amber-50 text-amber-800",
     bar: "bg-amber-500",
     soft: "bg-amber-50 text-amber-700",
@@ -85,7 +85,7 @@ export const QUEUE_THEMES: Record<QueueKey, QueueTheme> = {
   support: {
     tab: "border-indigo-300 bg-indigo-50 text-indigo-800",
     ring: "ring-2 ring-indigo-500",
-    badge: "bg-indigo-500 text-white",
+    badge: "bg-indigo-600 text-white",
     tag: "border-indigo-300 bg-indigo-50 text-indigo-800",
     bar: "bg-indigo-500",
     soft: "bg-indigo-50 text-indigo-700",
@@ -95,7 +95,7 @@ export const QUEUE_THEMES: Record<QueueKey, QueueTheme> = {
   deals: {
     tab: "border-emerald-300 bg-emerald-50 text-emerald-800",
     ring: "ring-2 ring-emerald-500",
-    badge: "bg-emerald-500 text-white",
+    badge: "bg-emerald-600 text-white",
     tag: "border-emerald-300 bg-emerald-50 text-emerald-800",
     bar: "bg-emerald-500",
     soft: "bg-emerald-50 text-emerald-700",
@@ -104,7 +104,7 @@ export const QUEUE_THEMES: Record<QueueKey, QueueTheme> = {
   payouts: {
     tab: "border-fuchsia-300 bg-fuchsia-50 text-fuchsia-800",
     ring: "ring-2 ring-fuchsia-500",
-    badge: "bg-fuchsia-500 text-white",
+    badge: "bg-fuchsia-600 text-white",
     tag: "border-fuchsia-300 bg-fuchsia-50 text-fuchsia-800",
     bar: "bg-fuchsia-500",
     soft: "bg-fuchsia-50 text-fuchsia-700",

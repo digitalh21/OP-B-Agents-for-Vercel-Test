@@ -56,7 +56,7 @@ export function TeamHub({ initialTab = "agents", viewerRole }: { initialTab?: Te
   return (
     <div>
       {/* ---- larger, clearer tab bar (7 tabs, Audit Trail last) ---- */}
-      <div className="flex gap-2 overflow-x-auto border-b bg-white px-3 pt-2 sm:px-4 lg:px-6 thin-scroll">
+      <div className="flex overflow-x-auto no-scrollbar border-b border-slate-200 bg-white px-3 pb-0.5 sm:px-4 lg:px-6">
         {TABS.map((t) => {
           const active = tab === t.key;
           return (
@@ -67,8 +67,10 @@ export function TeamHub({ initialTab = "agents", viewerRole }: { initialTab?: Te
               aria-selected={active}
               onClick={() => select(t.key)}
               className={cn(
-                "flex shrink-0 items-center gap-2 rounded-t-xl px-4 py-2.5 text-sm font-semibold transition",
-                active ? "border border-b-0 border-blue-200 bg-blue-50 text-blue-700 shadow-sm" : "text-slate-500 hover:bg-slate-50 hover:text-slate-700",
+                "flex min-h-[44px] shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-t-lg border-b-2 px-3 py-2.5 text-sm transition lg:flex-1 lg:basis-0",
+                active
+                  ? "border-blue-600 bg-blue-50/70 font-semibold text-blue-600"
+                  : "border-transparent font-medium text-slate-600 hover:text-slate-900",
               )}
             >
               <t.icon className="h-4 w-4" />
@@ -78,9 +80,7 @@ export function TeamHub({ initialTab = "agents", viewerRole }: { initialTab?: Te
         })}
       </div>
 
-      <div className="px-3 pb-1 pt-2 sm:px-4 lg:px-6">
-        <p className="text-[11px] text-muted-foreground">{TABS.find((t) => t.key === tab)?.hint}</p>
-      </div>
+      {/* Section titles/subtitles now live at the top of each panel (consistent header). */}
 
       {/* Panels remount on change so cross-tab edits are always visible. */}
       <div key={`${tab}-${nonce}`} className={tab === "audit" || tab === "hierarchy" || tab === "pages" || tab === "niches" ? "p-3 sm:p-4 lg:p-6" : "p-3 sm:p-4 lg:p-6"}>

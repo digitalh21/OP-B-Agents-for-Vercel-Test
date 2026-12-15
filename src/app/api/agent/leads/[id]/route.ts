@@ -13,11 +13,12 @@ import {
 } from "@/db/schema";
 import { audit, fail, handleError, ok } from "@/lib/api";
 import { requireUser } from "@/lib/auth";
-import { applyFieldPolicy, getFieldPolicy, modeFor, projectLead } from "@/lib/field-visibility";
+import { applyFieldPolicy, fieldRoleForUser, getFieldPolicy, modeFor, projectLead } from "@/lib/field-visibility";
 import { agentHistoryVisible } from "@/lib/settings";
 import { bumpDailyActivity } from "@/lib/activity";
 import { resolveCommission } from "@/lib/commission";
-import { historyAccessRequests } from "@/db/schema";
+import { crmLeads, historyAccessRequests } from "@/db/schema";
+import { routeLeadsToLostTab, safeSetCrmPipelineStatus } from "@/lib/research-leads";
 
 export const dynamic = "force-dynamic";
 
@@ -37,6 +38,7 @@ export async function GET(_request: Request, { params }: Params) {
   try {
     const user = await requireUser();
     const policy = await getFieldPolicy();
+    const fieldRole = await fieldRoleForUser(user);
     const id = Number((await params).id);
     if (!Number.isFinite(id)) return fail("Invalid lead id", 400);
 
@@ -85,18 +87,14 @@ export async function GET(_request: Request, { params }: Params) {
           ...row.lead,
           nicheName: row.nicheName,
           categoryName: row.nicheName,
-          // read-only cross-lead view never exposes a dialable number
-          phone: `${row.lead.phone.slice(0, 2)}•••••${row.lead.phone.slice(-2)}`,
-          phoneNormalized: null,
         } as Record<string, unknown>),
         policy,
-        user.role,
+        fieldRole,
       );
 
       return ok({
         lead: {
           id: row.lead.id,
-          accessUnlocked: false,
           callCount: row.lead.callCount,
           dealAmount: row.lead.dealAmount,
           contactName: row.lead.contactName,
@@ -111,10 +109,9 @@ export async function GET(_request: Request, { params }: Params) {
         dialTarget: null,
         fieldPolicy: Object.fromEntries(
           Object.keys(policy)
-            .filter((k) => modeFor(policy, k, user.role) !== "VISIBLE")
-            .map((k) => [k, modeFor(policy, k, user.role)]),
+            .filter((k) => modeFor(policy, k, fieldRole) !== "VISIBLE")
+            .map((k) => [k, modeFor(policy, k, fieldRole)]),
         ),
-        locked: true,
         submitted: true,
         history: { allowed: false, pastCount: xNotes.length, requests: [] },
         pastNotes: xNotes,
@@ -208,7 +205,6 @@ export async function GET(_request: Request, { params }: Params) {
         .limit(5),
     ]);
 
-    const locked = !row.lead.accessUnlocked;
     // Append-only timeline: a correction approval never deletes history. The form
     // unlocks when the newest APPROVED correction is newer than the newest report.
     const latestApproved = correction.find((c) => c.status === "APPROVED");
@@ -216,22 +212,19 @@ export async function GET(_request: Request, { params }: Params) {
     const submitted = Boolean(latestLog) && !(latestApproved && new Date(latestApproved.createdAt) > new Date(latestLog!.createdAt));
     const rejectedFlag = deals.some((d) => d.status === "REJECTED");
 
-    // Dual-layer masking: (1) per-lead access lock, (2) admin field visibility matrix.
+    // Strict Role Field Visibility Matrix only — there is no per-lead Locked state.
     const raw = {
       ...row.lead,
       nicheName: row.nicheName,
       categoryName: row.nicheName,
-      phone: locked ? `${row.lead.phone.slice(0, 2)}•••••${row.lead.phone.slice(-2)}` : row.lead.phone,
-      phoneNormalized: locked ? null : row.lead.phoneNormalized ?? row.lead.phone,
     } as Record<string, unknown>;
 
-    const fields = applyFieldPolicy(projectLead(raw), policy, user.role);
+    const fields = applyFieldPolicy(projectLead(raw), policy, fieldRole);
 
     return ok({
       lead: {
         // engine metadata
         id: row.lead.id,
-        accessUnlocked: row.lead.accessUnlocked,
         callCount: row.lead.callCount,
         dealAmount: row.lead.dealAmount,
         contactName: row.lead.contactName,
@@ -239,18 +232,17 @@ export async function GET(_request: Request, { params }: Params) {
         assignedAt: row.lead.assignedAt,
         archivedForAgent: row.lead.archivedForAgent,
         cycleCount: row.lead.cycleCount,
-        // policy-projected fields
+        // policy-projected fields (hidden fields omitted entirely)
         ...fields,
       },
-      canDial: modeFor(policy, "phone", user.role) !== "HIDDEN" && !locked,
+      canDial: modeFor(policy, "phone", fieldRole) !== "HIDDEN",
       commission: await resolveCommission(user.id),
-      dialTarget: modeFor(policy, "phone_normalized", user.role) === "HIDDEN" ? (locked ? null : row.lead.phone) : locked ? null : row.lead.phoneNormalized ?? row.lead.phone,
+      dialTarget: modeFor(policy, "phone", fieldRole) === "HIDDEN" ? null : row.lead.phoneNormalized ?? row.lead.phone,
       fieldPolicy: Object.fromEntries(
         Object.keys(policy)
-          .filter((k) => modeFor(policy, k, user.role) !== "VISIBLE")
-          .map((k) => [k, modeFor(policy, k, user.role)]),
+          .filter((k) => modeFor(policy, k, fieldRole) !== "VISIBLE")
+          .map((k) => [k, modeFor(policy, k, fieldRole)]),
       ),
-      locked,
       submitted,
       lastRejection: (() => {
         const rejected = [...deals].reverse().find((d) => d.status === "REJECTED");
@@ -295,7 +287,6 @@ export async function POST(request: Request, { params }: Params) {
 
     /* -------------------- native dialer start -------------------- */
     if (action === "call-start") {
-      if (!row.lead.accessUnlocked) return fail("Lead details locked. Request access from Admin.", 403);
       const [log] = await db
         .insert(callLogs)
         .values({ leadId: id, agentId: user.id, status: "DIALING", callStartedAt: new Date(), notes: null })
@@ -359,6 +350,7 @@ export async function POST(request: Request, { params }: Params) {
       // appears in the correct Unassigned Pipeline column.
       const autoUnassign = status === "NO_RESPONSE" ? "AUTO_NO_RESPONSE" : status === "REJECTED" ? "AUTO_REJECTED" : null;
 
+      const isPending = status === "PENDING";
       await db
         .update(leads)
         .set({
@@ -367,13 +359,22 @@ export async function POST(request: Request, { params }: Params) {
           updatedAt: new Date(),
           callCount: sql`${leads.callCount} + 1`,
           dealAmount: body.dealAmount ? String(body.dealAmount) : row.lead.dealAmount,
-          callStatus: body.callStatus ? String(body.callStatus) : row.lead.callStatus,
+          callStatus: isPending ? "Pending" : body.callStatus ? String(body.callStatus) : row.lead.callStatus,
+          ...(isPending ? { leadStatus: "Pending", pipelineStatus: "Pending" } : {}),
           callbackAt: body.callbackAt ? new Date(String(body.callbackAt)) : null,
           ...(autoUnassign
-            ? { assignedAgentId: null, assignedAt: null, accessUnlocked: false, unassignReason: autoUnassign }
+            ? { assignedAgentId: null, assignedAt: null, unassignReason: autoUnassign }
             : {}),
         })
         .where(eq(leads.id, id));
+
+      if (row.lead.leadCode && isPending) {
+        await db
+          .update(crmLeads)
+          .set({ leadStatus: "Pending", callStatus: "Pending" })
+          .where(eq(crmLeads.leadCode, row.lead.leadCode));
+        await safeSetCrmPipelineStatus({ leadCode: row.lead.leadCode }, "Pending");
+      }
 
       if (uploadId) {
         await db.update(uploads).set({ leadId: id }).where(eq(uploads.id, uploadId));
@@ -425,41 +426,41 @@ export async function POST(request: Request, { params }: Params) {
         },
       });
 
-      return ok({ logId: log.id, locked: true });
+      const { recordStatusHistory } = await import("@/lib/lead-history");
+      await recordStatusHistory({
+        leadId: id,
+        actor: { id: user.id, role: user.role, name: user.name },
+        oldStatus: row.lead.status,
+        newStatus: status,
+      });
+
+      return ok({ logId: log.id, submitted: true });
     }
 
-    /* -------------------- "I Lost My Efforts" -> Lost / Returned to Pool -------------------- */
+    /* -------------------- "I Lost My Efforts" -> Lost Lead (routed to Research -> Lost Leads tab) -------------------- */
     if (action === "lost-lead") {
       const reason = String(body.reason ?? "").trim();
-      if (reason.length < 10) return fail("Please describe why you are returning this lead (min 10 characters).", 422);
+      if (reason.length < 10) return fail("Please describe why you are marking this as a Lost Lead (min 10 characters).", 422);
 
-      await db
-        .update(leads)
-        .set({
-          status: "LOST",
-          assignedAgentId: null,
-          assignedAt: null,
-          lastTouchedAt: new Date(),
-          accessUnlocked: false,
-          updatedAt: new Date(),
-          // keep the reason on the record for management review
-          callStatus: "LOST_BY_AGENT",
-          unassignReason: "AGENT_LOST",
-        })
-        .where(eq(leads.id, id));
+      await routeLeadsToLostTab({
+        pipelineIds: [id],
+        actorId: user.id,
+        actorLabel: `${user.name} (${user.role})`,
+        reason,
+      });
 
       await db.insert(callLogs).values({
         leadId: id,
         agentId: user.id,
         status: "LOST",
-        notes: `Returned to pool — ${reason}`,
+        notes: `Marked as Lost Lead — ${reason}`,
         durationSeconds: 0,
         callEndedAt: new Date(),
       });
 
       await db.insert(notifications).values({
-        title: "Lead returned to pool",
-        body: `${user.name} released ${row.lead.businessName} (${row.lead.leadCode ?? `#${id}`}). Reason: ${reason.slice(0, 140)}`,
+        title: "Lead marked as Lost Lead",
+        body: `${user.name} marked ${row.lead.businessName} (${row.lead.leadCode ?? `#${id}`}) as Lost Lead (routed to Research → Lost Leads tab). Reason: ${reason.slice(0, 140)}`,
         audienceRole: "ALL",
         sentBy: user.id,
       });
@@ -469,11 +470,11 @@ export async function POST(request: Request, { params }: Params) {
         actorRole: user.role,
         leadId: id,
         action: "LEAD_LOST_RETURNED",
-        detail: reason,
+        detail: `Marked as Lost Lead (routed to Research → Lost Leads tab): ${reason}`,
       });
 
       await bumpDailyActivity(user.id, { statusChanges: 1 });
-      return ok({ ok: true, status: "LOST" });
+      return ok({ ok: true, status: "LOST", routedToLostTab: true });
     }
 
     /* -------------------- re-upload after rejection -------------------- */
@@ -564,23 +565,6 @@ export async function POST(request: Request, { params }: Params) {
       return ok({ request: cr });
     }
 
-    /* -------------------- unlock / re-assign -------------------- */
-    if (action === "unlock-request") {
-      await audit({
-        actorId: user.id,
-        actorRole: user.role,
-        leadId: id,
-        action: "LEAD_ACCESS_REQUESTED",
-        detail: "Agent requested prospect details unlock",
-      });
-      await db.insert(notifications).values({
-        title: "Lead access request",
-        body: `${user.name} requested unlock for ${row.lead.businessName} (#${id})`,
-        audienceRole: "ADMIN",
-        sentBy: user.id,
-      });
-      return ok({ requested: true });
-    }
 
     if (action === "whatsapp-sent") {
       await audit({

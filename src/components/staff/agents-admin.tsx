@@ -155,7 +155,17 @@ export function AgentsAdmin({ viewerRole }: { viewerRole?: string } = {}) {
   );
 
   return (
-    <div className="space-y-3 p-3 sm:p-4 lg:p-6">
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-bold text-slate-900">Agents &amp; HR</h1>
+          <p className="mt-0.5 text-sm text-slate-500">Directory, status controls, roles and quick actions</p>
+        </div>
+        <Button size="sm" className="gap-1.5 rounded-lg bg-blue-500 px-4 py-2 text-sm font-bold text-white shadow-sm hover:bg-blue-600" onClick={() => setCreateOpen(true)}>
+          <UserPlus className="h-4 w-4" /> Add Manual Agent
+        </Button>
+      </div>
+
       <div className="grid grid-cols-2 gap-2 lg:grid-cols-4">
         <Stat label="Agents" value={num(agents.length)} hint={`${onlineAgents.length} online now`} />
         <Stat label="KYC pending" value={num(pendingKyc.length)} tone="warn" hint="HR verification" />

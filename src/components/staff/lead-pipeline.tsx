@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Badge, DesktopTable, EmptyState, Input, Label, MobileList, NativeSelect, Stat } from "@/components/ui/field";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { LEAD_STATUSES, STATUS_META } from "@/lib/rbac";
+import { isManagementRole } from "@/lib/roles";
 import { BulkActionsBar } from "@/components/staff/bulk-actions-bar";
 import { FlaskConical } from "lucide-react";
 import { LeadEditPanel, LeadHistoryTimeline, type HistoryEntry } from "@/components/staff/lead-inspect";
@@ -23,6 +24,7 @@ type Lead = Record<string, unknown> & {
   id: number;
   nicheId: number;
   assignedAgentId: string | null;
+  assignedAt?: string | null;
   agentName?: string | null;
   accessUnlocked: boolean;
   callCount: number;
@@ -61,6 +63,7 @@ type Detail = {
   trail: Array<{ id: number; action: string; detail: string | null; createdAt: string; actorId: string | null }>;
   proofs: Array<{ id: number; url: string | null; kind: string; createdAt: string }>;
   history?: HistoryEntry[];
+  canSeeHistory?: boolean;
 };
 
 function str(v: unknown): string | null {
@@ -74,6 +77,7 @@ function visibleFields(policy: Record<string, string> | undefined) {
 
 export function LeadPipeline() {
   const { nicheId, setNicheId, user, niches } = useApp();
+  const canReturnToResearch = isManagementRole(user.role);
   const [data, setData] = useState<Payload | null>(null);
   const [page, setPage] = useState(1);
   const [status, setStatus] = useState("ALL");
@@ -91,6 +95,8 @@ export function LeadPipeline() {
 
   const load = useCallback(async () => {
     const params = new URLSearchParams({ page: String(page), pageSize: "500", view });
+    // Data Table tab shows ONLY assigned leads (assigned_agent_id IS NOT NULL).
+    if (view === "table") params.set("assignedOnly", "1");
     if (nicheId) params.set("nicheId", String(nicheId));
     if (status !== "ALL") params.set("status", status);
     if (agentId) params.set("agentId", String(agentId));
@@ -163,7 +169,32 @@ export function LeadPipeline() {
    * history (archived, assignment cleared) and both views refresh in place.
    */
   async function returnToResearch(leadIds: number[]) {
-    if (leadIds.length === 0) return;
+    if (!canReturnToResearch || leadIds.length === 0) return;
+    const idSet = new Set(leadIds);
+    const snapshot = data;
+
+    // Optimistic UI update: immediately remove lead(s) from active Lead Pipeline state
+    setData((prev) => {
+      if (!prev) return prev;
+      const nextRows = prev.rows.filter((r) => !idSet.has(r.id));
+      const removedCount = prev.rows.length - nextRows.length;
+      const removedUnassigned = prev.rows.filter((r) => idSet.has(r.id) && !r.assignedAgentId).length;
+      return {
+        ...prev,
+        rows: nextRows,
+        total: Math.max(0, prev.total - removedCount),
+        globalStats: {
+          ...prev.globalStats,
+          total: Math.max(0, prev.globalStats.total - removedCount),
+          unassigned: Math.max(0, prev.globalStats.unassigned - removedUnassigned),
+        },
+      };
+    });
+    setSelected((prev) => prev.filter((id) => !idSet.has(id)));
+    if (detail && idSet.has(detail.lead.id)) {
+      setDetail(null);
+    }
+
     setBusy(true);
     try {
       const res = await fetch("/api/research-leads", {
@@ -173,10 +204,15 @@ export function LeadPipeline() {
       });
       const json = (await res.json()) as { error?: string; returned?: number };
       if (!res.ok) throw new Error(json.error ?? `Return failed (${res.status})`);
-      toast.success(`${json.returned ?? leadIds.length} lead(s) returned to Research and Assign to SYS`);
-      setSelected([]);
+      toast.success("Lead moved to Return to Research and Assign to SYS queue", {
+        description:
+          (json.returned ?? leadIds.length) > 1
+            ? `${json.returned ?? leadIds.length} leads moved out of active Lead Pipeline.`
+            : undefined,
+      });
       await load();
     } catch (e) {
+      setData(snapshot);
       toast.error(e instanceof Error ? e.message : "Return to research failed");
     } finally {
       setBusy(false);
@@ -194,9 +230,14 @@ export function LeadPipeline() {
       const json = (await res.json()) as { error?: string };
       toast.error(json.error ?? "Update failed");
     } else {
-      toast.success("Lead updated");
+      if (body.action === "status" && body.status === "LOST") {
+        toast.success("Lead marked as Lost Lead and routed to Research → Lost Leads tab");
+      } else {
+        toast.success("Lead updated");
+      }
       await load();
-      if (detail?.lead.id === id) await openDetail(id);
+      if (detail?.lead.id === id && body.status !== "LOST") await openDetail(id);
+      else if (detail?.lead.id === id && body.status === "LOST") setDetail(null);
     }
     setBusy(false);
   }
@@ -314,7 +355,7 @@ export function LeadPipeline() {
     <div className="space-y-3 p-3 sm:p-4 lg:p-6">
       <div className="grid grid-cols-2 gap-2 lg:grid-cols-6">
         <Stat label="Leads in DB" value={num(stats?.total ?? 0)} hint={`${num(data?.totalPages ?? 0)} pages × 500`} />
-        <Stat label="Pool (Unassigned)" value={num(stats?.unassigned ?? 0)} tone="warn" hint="round-robin ready" />
+        <Stat label="Ready To Assign (Unassigned)" value={num(stats?.unassigned ?? 0)} tone="warn" hint="eligible for automation" />
         <Stat label="Payment pending" value={num(stats?.paymentPending ?? 0)} tone="info" hint="need proof review" />
         <Stat label="Closed won" value={num(stats?.closed ?? 0)} tone="success" />
         <Stat label="Pipeline value" value={inr(stats?.revenue ?? 0)} />
@@ -422,7 +463,8 @@ export function LeadPipeline() {
           onAssign={async (agentId) => bulkRun("assign", { agentId })}
           onStatus={async (status) => bulkRun("status", { status })}
           onResearch={() => returnToResearch(selected)}
-        onPool={async () => bulkRun("pool")}
+          canResearch={canReturnToResearch}
+          onPool={async () => bulkRun("pool")}
           onFields={async (fields) => bulkRun("fields", { fields })}
           canDelete={user.role === "ADMIN"}
           onDelete={async () => bulkRun("delete")}
@@ -453,8 +495,8 @@ export function LeadPipeline() {
                   ))}
                   <th className="p-2">Status</th>
                   <th className="p-2">Assigned Agent</th>
+                  <th className="p-2">Assigned Date &amp; Time</th>
                   <th className="p-2">Pipeline Status</th>
-                  <th className="p-2">Access</th>
                   <th className="p-2 text-right">Actions</th>
                 </tr>
               </thead>
@@ -493,35 +535,29 @@ export function LeadPipeline() {
                         {lead.assignedAgentId ? "Assigned" : "Pool"}
                       </span>
                     </td>
+                    <td className="whitespace-nowrap p-2 text-[11px] text-slate-700">
+                      {lead.assignedAt ? dateTime(lead.assignedAt) : "—"}
+                    </td>
                     <td className="p-2">
                       {statusSelect(lead)}
                       <div className="mt-1">{agentSelect(lead)}</div>
                       <span className="mt-0.5 block text-[9px] text-muted-foreground">Stage · quick reassign</span>
                     </td>
-                    <td className="p-2">
-                      <button
-                        onClick={() => void patchLead(lead.id, { action: lead.accessUnlocked ? "lock" : "unlock" })}
-                        className={cn(
-                          "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold",
-                          lead.accessUnlocked ? "border-emerald-200 bg-emerald-50 text-emerald-700" : "border-amber-200 bg-amber-50 text-amber-700",
-                        )}
-                      >
-                        {lead.accessUnlocked ? <Eye className="h-3 w-3" /> : <Lock className="h-3 w-3" />}
-                        {lead.accessUnlocked ? "Unlocked" : "Locked"}
-                      </button>
-                    </td>
                     <td className="p-2 text-right">
                       <div className="mb-1 flex items-center justify-end gap-1">
                         <OpenLeadButton leadId={lead.id} leadCode={String(lead.lead_code ?? lead.id)} isStaff={true} />
-                        <button
-                          type="button"
-                          className="inline-flex h-7 w-7 items-center justify-center rounded-md text-amber-700 hover:bg-amber-50"
-                          onClick={() => void returnToResearch([lead.id])}
-                          title="Return to Research and Assign to SYS"
-                          aria-label="Return to Research and Assign to SYS"
-                        >
-                          <RotateCcw className="h-4 w-4" />
-                        </button>
+                        {canReturnToResearch ? (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            className="inline-flex h-7 items-center gap-1 rounded-md border border-amber-300 bg-amber-50 px-2 text-[10px] font-semibold text-amber-800 hover:bg-amber-100 disabled:opacity-50"
+                            onClick={() => void returnToResearch([lead.id])}
+                            title="Return to Research and Assign to SYS"
+                            aria-label="Return to Research and Assign to SYS"
+                          >
+                            <RotateCcw className="h-3 w-3" /> Return to Research
+                          </button>
+                        ) : null}
                       </div>
                       {user.role === "ADMIN" ? (
                         <button
@@ -568,9 +604,6 @@ export function LeadPipeline() {
                       {str(lead.lead_code) ?? `#${lead.id}`} · {str(lead.category_name) ?? "—"} · {str(lead.city_keyword) ?? "—"}
                     </p>
                   </button>
-                  <Badge className={cn("shrink-0 border", lead.accessUnlocked ? "border-emerald-200 bg-emerald-50 text-emerald-700" : "border-amber-200 bg-amber-50 text-amber-700")}>
-                    {lead.accessUnlocked ? "unlocked" : "locked"}
-                  </Badge>
                 </div>
 
                 {/* dynamic field grid for this role */}
@@ -609,26 +642,28 @@ export function LeadPipeline() {
                       size="xs"
                     />
                   </span>
+                  <span className="inline-flex items-center gap-1 text-[10px]">
+                    <span className="text-muted-foreground">Assigned Date &amp; Time:</span>
+                    <span className="font-medium">{lead.assignedAt ? dateTime(lead.assignedAt) : "—"}</span>
+                  </span>
                 </div>
 
                 <div className="mt-2 flex items-center justify-between gap-2">
                   <span className="text-[10px] text-muted-foreground">{timeAgo(lead.updatedAt)}</span>
                   <div className="flex items-center gap-1.5">
-                    <Button size="xs" variant="outline" onClick={() => void patchLead(lead.id, { action: lead.accessUnlocked ? "lock" : "unlock" })}>
-                      {lead.accessUnlocked ? <Lock className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
-                      {lead.accessUnlocked ? "Lock" : "Unlock"}
-                    </Button>
                     <OpenLeadButton leadId={lead.id} leadCode={String(lead.lead_code ?? lead.id)} isStaff={true} />
-                    <Button
-                      size="xs"
-                      variant="outline"
-                      className="border-violet-300 bg-violet-50 text-violet-800"
-                      disabled={busy}
-                      title="Move this lead back into the Research and Assign to SYS queue"
-                      onClick={() => void returnToResearch([lead.id])}
-                    >
-                      <FlaskConical className="h-3 w-3" /> Return to Research
-                    </Button>
+                    {canReturnToResearch ? (
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        className="border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100"
+                        disabled={busy}
+                        title="Return to Research and Assign to SYS"
+                        onClick={() => void returnToResearch([lead.id])}
+                      >
+                        <FlaskConical className="h-3 w-3" /> Return to Research
+                      </Button>
+                    ) : null}
                     <Button size="xs" variant="ghost" onClick={() => void openDetail(lead.id)}>
                       Details
                     </Button>
@@ -804,22 +839,26 @@ export function LeadPipeline() {
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   <Field label="Contact" value={detail.lead.contactName ?? "—"} />
                   <Field label="Assigned To" value={detail.agentName ?? "Pool"} />
+                  <Field label="Assigned Date & Time" value={detail.lead.assignedAt ? dateTime(detail.lead.assignedAt) : "—"} />
                   <Field label="Deal value" value={detail.lead.dealAmount ? inr(detail.lead.dealAmount) : "—"} />
                   <Field label="Batch" value={detail.lead.batchId ?? "—"} />
                 </div>
 
                 <div className="flex flex-wrap gap-2">
-                  <Button
-                    size="sm"
-                    variant={detail.lead.accessUnlocked ? "outline" : "default"}
-                    onClick={() => void patchLead(detail.lead.id, { action: detail.lead.accessUnlocked ? "lock" : "unlock" })}
-                  >
-                    {detail.lead.accessUnlocked ? <Lock className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-                    {detail.lead.accessUnlocked ? "Lock details" : "Unlock details"}
-                  </Button>
                   <Button size="sm" variant="secondary" onClick={() => void patchLead(detail.lead.id, { action: "status", status: "CALLBACK" })}>
                     Mark callback
                   </Button>
+                  {canReturnToResearch ? (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100"
+                      disabled={busy}
+                      onClick={() => void returnToResearch([detail.lead.id])}
+                    >
+                      <RotateCcw className="h-4 w-4" /> Return to Research and Assign to SYS
+                    </Button>
+                  ) : null}
                 </div>
 
                 <div>
@@ -861,7 +900,7 @@ export function LeadPipeline() {
                     void load();
                   }}
                 />
-                <LeadHistoryTimeline entries={detail.history ?? []} />
+                {detail.canSeeHistory ? <LeadHistoryTimeline entries={detail.history ?? []} /> : null}
 
                 {detail.proofs.length ? (
                   <div>

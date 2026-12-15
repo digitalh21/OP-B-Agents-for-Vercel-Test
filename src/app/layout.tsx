@@ -8,12 +8,22 @@ export const metadata: Metadata = {
   title: "Auto Growth Systems — Telecalling CRM & HR Suite",
   description:
     "Auto Growth Systems — enterprise telecalling CRM and HR suite with RBAC, a 1M-lead pipeline, approvals, payouts and KYC.",
+  applicationName: "AGS CRM",
+  appleWebApp: {
+    capable: true,
+    statusBarStyle: "default",
+    title: "AGS CRM",
+  },
+  icons: {
+    icon: "/icon.svg",
+    apple: "/icon.svg",
+  },
 };
 
 export const viewport: Viewport = {
   width: "device-width",
   initialScale: 1,
-  maximumScale: 1,
+  viewportFit: "cover",
   themeColor: "#1d4ed8",
 };
 

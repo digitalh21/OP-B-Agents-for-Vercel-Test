@@ -5,6 +5,8 @@ import { leads, niches, users } from "@/db/schema";
 import { audit, fail, handleError, ok } from "@/lib/api";
 import { asUserId, requireStaff } from "@/lib/auth";
 import { recordLeadHistory } from "@/lib/lead-history";
+import { routeLeadsToLostTab, safeSetCrmPipelineStatus } from "@/lib/research-leads";
+import { crmLeads, researchLeads } from "@/db/schema";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
@@ -233,28 +235,25 @@ export async function PATCH(request: Request) {
       .orderBy(users.id);
     if (agents.length === 0) return fail("No active agents to assign", 409);
 
-    // Leads already assigned today — the quota is a per-day ceiling.
-    const assignedToday = await db
+    // Smart Daily Top-Up: untouched NEW leads each agent still holds count against their limit.
+    const untouchedRows = await db
       .select({ agentId: leads.assignedAgentId, value: sql<number>`count(*)::int` })
       .from(leads)
-      .where(sql`${leads.assignedAt}::date = current_date and ${leads.assignedAgentId} is not null`)
+      .where(sql`${leads.status} = 'NEW' and ${leads.lastTouchedAt} is null and ${leads.assignedAgentId} is not null and ${leads.archivedForAgent} = false`)
       .groupBy(leads.assignedAgentId);
-    const usedMap = new Map(assignedToday.map((r) => [r.agentId, Number(r.value)]));
+    const usedMap = new Map(untouchedRows.map((r) => [r.agentId, Number(r.value)]));
 
     // Remaining capacity per agent.
     const capacity = new Map<string, number>();
-    const quotaRows: Array<{ id: string; quota: number | null; remaining: number; used: number }> = [];
+    const quotaRows: Array<{ id: string; quota: number | null; perDayLimit?: number | null; remaining: number; used: number }> = [];
     for (const agent of agents) {
       const used = usedMap.get(agent.id) ?? 0;
-      // Quota semantics: null -> unlimited (classic round-robin). 0 -> paused.
-      const cap = respectQuota
-        ? (agent.dailyLeadLimit ?? agent.dailyLeadQuota) === null
-          ? Number.POSITIVE_INFINITY
-          : Math.max(0, (agent.dailyLeadLimit ?? agent.dailyLeadQuota) as number)
-        : Number.POSITIVE_INFINITY;
+      // Per Day Lead Limit (default 40); 0 = paused. Remaining = limit - untouched NEW held.
+      const rawCap = agent.dailyLeadLimit ?? agent.dailyLeadQuota;
+      const cap = !respectQuota ? Number.POSITIVE_INFINITY : rawCap === null ? 40 : Math.max(0, Math.floor(Number(rawCap) || 0));
       const remaining = cap === Number.POSITIVE_INFINITY ? Number.POSITIVE_INFINITY : Math.max(0, cap - used);
       capacity.set(agent.id, remaining);
-      quotaRows.push({ id: agent.id, quota: agent.dailyLeadQuota, used, remaining: remaining === Number.POSITIVE_INFINITY ? -1 : remaining });
+      quotaRows.push({ id: agent.id, quota: agent.dailyLeadQuota, perDayLimit: cap === Number.POSITIVE_INFINITY ? null : cap, used, remaining: remaining === Number.POSITIVE_INFINITY ? -1 : remaining });
     }
 
     const assignable = agents.filter((a) => (capacity.get(a.id) ?? 0) > 0);
@@ -269,15 +268,17 @@ export async function PATCH(request: Request) {
       });
     }
 
-    // Pull from the pool (niche-scoped when requested).
+    // Pull ONLY from leads in the Ready To Assign state (niche-scoped when requested).
+    const poolBase = [
+      isNull(leads.assignedAgentId),
+      eq(leads.archivedForAgent, false),
+      sql`upper(coalesce(${leads.researchStatus}, '')) in ('READY_TO_ASSIGN', 'READY')`,
+      ...(body.nicheId ? [eq(leads.nicheId, Number(body.nicheId))] : []),
+    ];
     const pool = await db
-      .select({ id: leads.id, nicheId: leads.nicheId })
+      .select({ id: leads.id, leadCode: leads.leadCode, nicheId: leads.nicheId })
       .from(leads)
-      .where(
-        body.nicheId
-          ? and(isNull(leads.assignedAgentId), eq(leads.nicheId, Number(body.nicheId)))
-          : isNull(leads.assignedAgentId),
-      )
+      .where(and(...poolBase))
       .orderBy(leads.id)
       .limit(limit);
 
@@ -299,12 +300,57 @@ export async function PATCH(request: Request) {
         if ((capacity.get(candidate.id) ?? 0) > 0) {
           await db
             .update(leads)
-            .set({ assignedAgentId: candidate.id, assignedAt: new Date(), status: "NEW", updatedAt: new Date() })
+            .set({
+              assignedAgentId: candidate.id,
+              assignedAt: new Date(),
+              status: "NEW",
+              leadStatus: "New",
+              pipelineStatus: "New",
+              callStatus: "New",
+              researchStatus: "SENT",
+              poolStatus: "assigned",
+              updatedAt: new Date(),
+            })
             .where(eq(leads.id, lead.id));
+          if (lead.leadCode) {
+            await db
+              .update(crmLeads)
+              .set({
+                assignedAgentId: candidate.id,
+                assignedAt: new Date(),
+                leadStatus: "New",
+                callStatus: "New",
+                researchStatus: "SENT",
+                poolStatus: "assigned",
+              })
+              .where(eq(crmLeads.leadCode, lead.leadCode));
+            await safeSetCrmPipelineStatus({ leadCode: lead.leadCode }, "New");
+            await db
+              .update(researchLeads)
+              .set({
+                assignedAgentId: candidate.id,
+                researchStatus: "SENT",
+                poolStatus: "assigned",
+                callStatus: "New",
+                leadStatus: "New",
+                updatedAt: new Date(),
+              })
+              .where(eq(researchLeads.leadCode, lead.leadCode));
+          }
           await recordLeadHistory({
             leadId: lead.id,
             actor: { id: staff.id, role: staff.role, name: staff.name },
-            changes: [{ field: "Assigned Agent (auto)", oldValue: null, newValue: candidate.name }],
+            changes: [
+              {
+                field: "assigned_to",
+                oldValue: null,
+                newValue: candidate.name,
+                changeType: "ASSIGNMENT",
+                assignedTo: candidate.id,
+                assignedBy: staff.id,
+                assignedAt: new Date(),
+              },
+            ],
           });
           capacity.set(candidate.id, (capacity.get(candidate.id) ?? 0) - 1);
           assigned += 1;
@@ -400,14 +446,52 @@ export async function PUT(request: Request) {
     }
 
     if (op === "status") {
-      const status = String(body.status ?? "");
-      if (!["NEW", "IN_PROGRESS", "CALLBACK", "NO_RESPONSE", "REJECTED", "PAYMENT_APPROVAL", "CLOSED", "LOST"].includes(status)) {
+      const status = String(body.status ?? "").toUpperCase();
+      if (
+        ![
+          "NEW",
+          "PENDING",
+          "IN_PROGRESS",
+          "CALLBACK",
+          "NO_RESPONSE",
+          "REJECTED",
+          "PAYMENT_APPROVAL",
+          "CLOSED",
+          "ARCHIVED",
+          "LOST",
+        ].includes(status)
+      ) {
         return fail("Invalid status", 422);
       }
-      // Moving into a recycling status keeps the agent (management choice);
-      // use op=pool to also release ownership.
+      if (status === "LOST") {
+        const routed = await routeLeadsToLostTab({
+          pipelineIds: ids,
+          actorId: staff.id,
+          actorLabel: `${staff.name} (${staff.role})`,
+          reason: "Bulk marked as Lost Lead",
+        });
+        await audit({
+          actorId: staff.id,
+          actorRole: staff.role,
+          action: "BULK_MARKED_LOST",
+          detail: `${routed.length} lead(s) marked as Lost Lead and routed to Research → Lost Leads tab`,
+          meta: { ids, routed },
+        });
+        return ok({ updated: routed.length, op: "status", routedToLostTab: true });
+      }
       const before = await db.select({ id: leads.id, status: leads.status }).from(leads).where(inArray(leads.id, ids));
-      await db.update(leads).set({ status, updatedAt: now }).where(inArray(leads.id, ids));
+      await db
+        .update(leads)
+        .set({
+          status,
+          ...(status === "PENDING"
+            ? { leadStatus: "Pending", pipelineStatus: "Pending", callStatus: "Pending", archivedForAgent: false }
+            : status === "ARCHIVED"
+              ? { leadStatus: "Archived", pipelineStatus: "Archived", callStatus: "Archived", archivedForAgent: true }
+              : {}),
+          updatedAt: now,
+        })
+        .where(inArray(leads.id, ids));
       await Promise.all(
         before
           .filter((l) => l.status !== status)

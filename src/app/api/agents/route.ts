@@ -21,6 +21,7 @@ import { ensureSeed } from "@/lib/seed";
 import { ensureTables } from "@/db/bootstrap";
 import { getProfileExtras } from "@/lib/profile-locks";
 import { logAdminAudit, logProfileActivity } from "@/lib/activity-log";
+import { tursoConfigured, tursoRun } from "@/lib/turso";
 
 /** Seniority order — mirrors ROLE_RANK in /api/auth/impersonate. */
 const ROLE_RANK: Record<string, number> = { AGENT: 1, MANAGER: 2, HR: 3, ADMIN: 4 };
@@ -288,7 +289,18 @@ export async function DELETE(request: Request) {
       await db.delete(dailyActivity).where(sql`${dailyActivity.userId} = ${targetId}::uuid`);
       await db.delete(timeLogs).where(sql`${timeLogs.userId} = ${targetId}::uuid`);
       await db.delete(notifications).where(sql`${notifications.targetUserId} = ${targetId}::uuid`);
-      await db.delete(profileActivityLogs).where(eq(profileActivityLogs.userId, targetId));
+      if (tursoConfigured()) {
+        try {
+          await tursoRun({
+            sql: `DELETE FROM turso_audit_logs WHERE entity_id = ? AND id LIKE 'profile_activity_logs:%'`,
+            args: [targetId],
+          });
+        } catch (e) {
+          console.error("[agents] Turso profile-activity purge failed", e instanceof Error ? e.message : e);
+        }
+      } else {
+        await db.delete(profileActivityLogs).where(eq(profileActivityLogs.userId, targetId));
+      }
       await db.delete(profiles).where(sql`${profiles.userId} = ${targetId}::uuid`);
       await db.delete(users).where(eq(users.id, targetId));
 

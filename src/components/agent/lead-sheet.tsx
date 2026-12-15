@@ -6,7 +6,7 @@ import { toast } from "sonner";
 import { Badge, EmptyState, Input, NativeSelect } from "@/components/ui/field";
 import { SecureLink } from "@/components/shared/secure-link";
 import { cn, dateTime, inr } from "@/lib/utils";
-import { CALL_STATUS_PRESETS, PIPELINE_STATUS_PRESETS, withLiveCallStatuses, withLivePipelineStatuses, type LeadRow } from "@/lib/lead-sheet";
+import { CALL_STATUS_PRESETS, PIPELINE_STATUS_PRESETS, isLostLeadLabel, withLiveCallStatuses, withLivePipelineStatuses, type LeadRow } from "@/lib/lead-sheet";
 import { useFeatureFlags } from "@/components/shared/feature-flags";
 import { canSeeNichesFilter } from "@/lib/rbac";
 import { normalizeRole } from "@/lib/menu-visibility";
@@ -31,13 +31,16 @@ type Payload = {
 const PIPELINE_CARD: Record<string, { card: string; dot: string; text: string; count: string }> = {
   pool: { card: "border-amber-200 bg-amber-50", dot: "bg-amber-500", text: "text-amber-700", count: "text-amber-800" },
   new: { card: "border-blue-200 bg-blue-50", dot: "bg-blue-600", text: "text-blue-700", count: "text-blue-800" },
+  pending: { card: "border-cyan-200 bg-cyan-50", dot: "bg-cyan-600", text: "text-cyan-700", count: "text-cyan-800" },
   contacted: { card: "border-sky-200 bg-sky-50", dot: "bg-sky-500", text: "text-sky-700", count: "text-sky-800" },
   "follow-up": { card: "border-indigo-200 bg-indigo-50", dot: "bg-indigo-600", text: "text-indigo-700", count: "text-indigo-800" },
   interested: { card: "border-purple-200 bg-purple-50", dot: "bg-purple-600", text: "text-purple-700", count: "text-purple-800" },
   "demo scheduled": { card: "border-pink-200 bg-pink-50", dot: "bg-pink-500", text: "text-pink-700", count: "text-pink-800" },
   negotiation: { card: "border-violet-200 bg-violet-50", dot: "bg-violet-600", text: "text-violet-700", count: "text-violet-800" },
+  "payment approval": { card: "border-purple-200 bg-purple-50", dot: "bg-purple-600", text: "text-purple-700", count: "text-purple-800" },
   "closed won": { card: "border-emerald-200 bg-emerald-50", dot: "bg-emerald-600", text: "text-emerald-700", count: "text-emerald-800" },
-  "closed lost": { card: "border-rose-200 bg-rose-50", dot: "bg-rose-600", text: "text-rose-700", count: "text-rose-800" },
+  archived: { card: "border-gray-300 bg-gray-100", dot: "bg-gray-500", text: "text-gray-600", count: "text-gray-700" },
+  "lost lead": { card: "border-rose-200 bg-rose-50", dot: "bg-rose-600", text: "text-rose-700", count: "text-rose-800" },
   "not interested": { card: "border-gray-300 bg-gray-100", dot: "bg-gray-500", text: "text-gray-600", count: "text-gray-700" },
 };
 const pipelineCardTone = (label: string) => PIPELINE_CARD[label.trim().toLowerCase()] ?? PIPELINE_CARD["new"]!;
@@ -47,6 +50,7 @@ type Tone = { bg: string; border: string; text: string; dot: string; ring: strin
 const SLATE: Tone = { bg: "bg-slate-100", border: "border-slate-300", text: "text-slate-800", dot: "bg-slate-400", ring: "ring-slate-800", solid: "bg-slate-800" };
 const CALL_TONE: Record<string, Tone> = {
   new: { bg: "bg-blue-50", border: "border-blue-200", text: "text-blue-700", dot: "bg-blue-600", ring: "ring-blue-600", solid: "bg-blue-600" },
+  pending: { bg: "bg-cyan-50", border: "border-cyan-200", text: "text-cyan-700", dot: "bg-cyan-600", ring: "ring-cyan-600", solid: "bg-cyan-600" },
   "in process": { bg: "bg-indigo-50", border: "border-indigo-200", text: "text-indigo-700", dot: "bg-indigo-600", ring: "ring-indigo-600", solid: "bg-indigo-600" },
   callback: { bg: "bg-amber-50", border: "border-amber-200", text: "text-amber-800", dot: "bg-amber-500", ring: "ring-amber-500", solid: "bg-amber-500" },
   "no response": { bg: "bg-orange-50", border: "border-orange-200", text: "text-orange-700", dot: "bg-orange-500", ring: "ring-orange-500", solid: "bg-orange-500" },
@@ -54,20 +58,22 @@ const CALL_TONE: Record<string, Tone> = {
   "payment approval": { bg: "bg-purple-50", border: "border-purple-200", text: "text-purple-700", dot: "bg-purple-600", ring: "ring-purple-600", solid: "bg-purple-600" },
   "closed won": { bg: "bg-emerald-50", border: "border-emerald-200", text: "text-emerald-700", dot: "bg-emerald-600", ring: "ring-emerald-600", solid: "bg-emerald-600" },
   archived: { bg: "bg-gray-100", border: "border-gray-300", text: "text-gray-600", dot: "bg-gray-500", ring: "ring-gray-500", solid: "bg-gray-500" },
-  "lost / returned to pool": { bg: "bg-teal-50", border: "border-teal-200", text: "text-teal-700", dot: "bg-teal-600", ring: "ring-teal-600", solid: "bg-teal-600" },
-  pending: { bg: "bg-cyan-50", border: "border-cyan-200", text: "text-cyan-700", dot: "bg-cyan-600", ring: "ring-cyan-600", solid: "bg-cyan-600" },
+  "lost lead": { bg: "bg-rose-50", border: "border-rose-200", text: "text-rose-700", dot: "bg-rose-600", ring: "ring-rose-600", solid: "bg-rose-600" },
 };
 /** Spec palette for the PIPELINE sales stages (ATT matches the dropdown screenshot). */
 const PIPELINE_TONE: Record<string, Tone> = {
   pool: SLATE,
   new: SLATE,
+  pending: { bg: "bg-cyan-50", border: "border-cyan-200", text: "text-cyan-700", dot: "bg-cyan-600", ring: "ring-cyan-600", solid: "bg-cyan-600" },
   contacted: { bg: "bg-amber-50", border: "border-amber-200", text: "text-amber-800", dot: "bg-amber-500", ring: "ring-amber-500", solid: "bg-amber-500" },
   "follow-up": { bg: "bg-orange-50", border: "border-orange-200", text: "text-orange-700", dot: "bg-orange-500", ring: "ring-orange-500", solid: "bg-orange-500" },
   interested: { bg: "bg-indigo-50", border: "border-indigo-200", text: "text-indigo-700", dot: "bg-indigo-600", ring: "ring-indigo-600", solid: "bg-indigo-600" },
   "demo scheduled": { bg: "bg-violet-50", border: "border-violet-200", text: "text-violet-700", dot: "bg-violet-600", ring: "ring-violet-600", solid: "bg-violet-600" },
   negotiation: { bg: "bg-purple-50", border: "border-purple-200", text: "text-purple-700", dot: "bg-purple-600", ring: "ring-purple-600", solid: "bg-purple-600" },
+  "payment approval": { bg: "bg-purple-50", border: "border-purple-200", text: "text-purple-700", dot: "bg-purple-600", ring: "ring-purple-600", solid: "bg-purple-600" },
   "closed won": { bg: "bg-emerald-50", border: "border-emerald-200", text: "text-emerald-700", dot: "bg-emerald-600", ring: "ring-emerald-600", solid: "bg-emerald-600" },
-  "closed lost": { bg: "bg-rose-50", border: "border-rose-200", text: "text-rose-700", dot: "bg-rose-600", ring: "ring-rose-600", solid: "bg-rose-600" },
+  archived: { bg: "bg-gray-100", border: "border-gray-300", text: "text-gray-600", dot: "bg-gray-500", ring: "ring-gray-500", solid: "bg-gray-500" },
+  "lost lead": { bg: "bg-rose-50", border: "border-rose-200", text: "text-rose-700", dot: "bg-rose-600", ring: "ring-rose-600", solid: "bg-rose-600" },
   "not interested": { bg: "bg-gray-100", border: "border-gray-300", text: "text-gray-600", dot: "bg-gray-500", ring: "ring-gray-500", solid: "bg-gray-500" },
 };
 const callTone = (label?: string | null): Tone => CALL_TONE[(label ?? "").trim().toLowerCase()] ?? SLATE;
@@ -169,6 +175,7 @@ export function LeadSheet({ role }: { role: string }) {
   /** Inline call-status change — instant optimistic bump of the bottom pill strip (statusCounts). */
   async function updateCallStatus(leadId: number, next: string) {
     const previous = data;
+    const isLost = isLostLeadLabel(next);
     setData((d) => {
       if (!d) return d;
       const target = d.leads.find((l) => l.id === leadId);
@@ -179,18 +186,13 @@ export function LeadSheet({ role }: { role: string }) {
         counts[matched] = Math.max(0, (counts[matched] ?? 0) + delta);
       };
       if (from && from.trim().toLowerCase() !== next.trim().toLowerCase()) bump(from, -1);
-      bump(next, 1);
+      if (!isLost) bump(next, 1);
       return {
         ...d,
-        leads: d.leads.map((l) =>
-          l.id === leadId
-            ? {
-                ...l,
-                call_status: next,
-                ...(next === "Lost / Returned to Pool" ? { assigned_agent_id: null as string | null, pool_status: "open" as const } : {}),
-              }
-            : l,
-        ),
+        leads: isLost
+          ? d.leads.filter((l) => l.id !== leadId)
+          : d.leads.map((l) => (l.id === leadId ? { ...l, call_status: next } : l)),
+        total: isLost ? Math.max(0, d.total - 1) : d.total,
         statusCounts: counts,
       };
     });
@@ -202,7 +204,9 @@ export function LeadSheet({ role }: { role: string }) {
       });
       const json = (await res.json().catch(() => ({}))) as { error?: string };
       if (!res.ok) throw new Error(json.error ?? `Update failed (${res.status})`);
-      toast.success(`Call status → ${next}`);
+      toast.success(
+        isLost ? "Marked as Lost Lead and routed to Research → Lost Leads tab" : `Call status → ${next}`,
+      );
     } catch (e) {
       setData(previous ?? null);
       toast.error(e instanceof Error ? e.message : "Could not update call status");
@@ -361,6 +365,7 @@ export function LeadSheet({ role }: { role: string }) {
   /** Inline Pipeline Status change — optimistic UI; server writes lead_status (+ pipeline_status) with audit trail + lead_history; Lost returns the row to the pool. */
   async function updatePipelineStatus(leadId: number, next: string) {
     const previous = data;
+    const isLost = isLostLeadLabel(next);
     setData((d) => {
       if (!d) return d;
       const target = d.leads.find((l) => l.id === leadId);
@@ -371,19 +376,21 @@ export function LeadSheet({ role }: { role: string }) {
         counts[matched] = Math.max(0, (counts[matched] ?? 0) + delta);
       };
       if (from && from.trim().toLowerCase() !== next.trim().toLowerCase()) bump(from, -1);
-      bump(next, 1);
+      if (!isLost) bump(next, 1);
       return {
         ...d,
-        leads: d.leads.map((l) =>
-          l.id === leadId
-            ? {
-                ...l,
-                lead_status: next,
-                pipeline_status: next,
-                ...(next === "Lost / Returned to Pool" ? { assigned_agent_id: null as string | null, pool_status: "open" as const } : {}),
-              }
-            : l,
-        ),
+        leads: isLost
+          ? d.leads.filter((l) => l.id !== leadId)
+          : d.leads.map((l) =>
+              l.id === leadId
+                ? {
+                    ...l,
+                    lead_status: next,
+                    pipeline_status: next,
+                  }
+                : l,
+            ),
+        total: isLost ? Math.max(0, d.total - 1) : d.total,
         pipelineStatusCounts: counts,
       };
     });
@@ -395,7 +402,9 @@ export function LeadSheet({ role }: { role: string }) {
       });
       const json = (await res.json().catch(() => ({}))) as { error?: string; returnedToPool?: boolean };
       if (!res.ok) throw new Error(json.error ?? `Update failed (${res.status})`);
-      toast.success(next === "Lost / Returned to Pool" ? "Returned to Pool — agent unassigned" : `Pipeline status → ${next}`);
+      toast.success(
+        isLost ? "Marked as Lost Lead and routed to Research → Lost Leads tab" : `Pipeline status → ${next}`,
+      );
     } catch (e) {
       setData(previous ?? null);
       toast.error(e instanceof Error ? e.message : "Could not update pipeline status");
@@ -614,7 +623,7 @@ export function LeadSheet({ role }: { role: string }) {
           <table className="w-full min-w-[1100px] text-left text-xs">
             <thead className="bg-slate-50 text-[10px] uppercase tracking-wide text-muted-foreground">
               <tr>
-                <th className="px-3 py-2">Lead</th>
+                <th className="sticky left-0 z-10 bg-slate-50 px-3 py-2">Lead</th>
                 <th className="px-3 py-2">Assigned</th>
                 <th className="px-3 py-2">Niche · City</th>
                 <th className="px-3 py-2">Rating</th>
@@ -635,11 +644,16 @@ export function LeadSheet({ role }: { role: string }) {
                 const shown = Boolean(r);
                 return (
                   <tr key={l.id} className="align-top hover:bg-slate-50/60">
-                    <td className="px-3 py-2">
+                    <td className="sticky left-0 bg-white px-3 py-2 shadow-[1px_0_0_#e2e8f0]">
                       <p className="font-bold text-slate-900">{l.title}</p>
                       <p className="font-mono text-[10px] text-muted-foreground">{l.lead_code}</p>
                     </td>
                     <td className="whitespace-nowrap px-3 py-2">
+                      {l.assigned_at ? (
+                        <p className="mb-1 text-center text-[9px] font-semibold uppercase tracking-wide text-slate-500">
+                          Assigned {dateTime(l.assigned_at)}
+                        </p>
+                      ) : null}
                       {isAgent ? (
                         l.assigned_agent_id ? (
                           <span className="inline-flex min-w-[6.5rem] items-center justify-center rounded-lg border border-slate-200 bg-white px-3 py-2 text-[11px] font-bold text-slate-700 shadow-sm">

@@ -32,7 +32,7 @@ export function FieldPermissionsPanel({
   const [detailField, setDetailField] = useState<string | null>(null);
   const [showHistory, setShowHistory] = useState(true);
   const [historyBusy, setHistoryBusy] = useState(false);
-  const [previewRole, setPreviewRole] = useState<string | null>(null);
+  const [previewRole, setPreviewRole] = useState<string | null>("AGENT");
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -77,7 +77,7 @@ export function FieldPermissionsPanel({
   function setMode(fieldKey: string, role: string, mode: FieldMode) {
     if (!canEdit) return;
     const field = LEAD_FIELDS.find((f) => f.key === fieldKey);
-    if (field?.adminLocked && role === "ADMIN" && mode === "HIDDEN") {
+    if (field?.adminLocked && (role === "ADMIN" || role === "SUPER_ADMIN") && mode === "HIDDEN") {
       toast.error(`${field.label} cannot be hidden from ADMIN (pipeline integrity)`);
       return;
     }
@@ -128,7 +128,7 @@ export function FieldPermissionsPanel({
     setDraft((prev) => {
       const next: Policy = { ...prev };
       for (const field of LEAD_FIELDS) {
-        if (field.adminLocked && role === "ADMIN" && mode === "HIDDEN") continue;
+        if (field.adminLocked && (role === "ADMIN" || role === "SUPER_ADMIN") && mode === "HIDDEN") continue;
         next[field.key] = { ...(next[field.key] ?? {}), [role]: mode };
       }
       return next;
@@ -141,7 +141,7 @@ export function FieldPermissionsPanel({
     setDraft((prev) => {
       const next: Policy = { ...prev };
       for (const role of ROLES) {
-        if (field?.adminLocked && role.key === "ADMIN" && mode === "HIDDEN") continue;
+        if (field?.adminLocked && (role.key === "ADMIN" || role.key === "SUPER_ADMIN") && mode === "HIDDEN") continue;
         next[fieldKey] = { ...(next[fieldKey] ?? {}), [role.key]: mode };
       }
       return next;
@@ -161,7 +161,7 @@ export function FieldPermissionsPanel({
   return (
     <div className="space-y-3 p-3 sm:p-4 lg:p-6">
       <div className="grid grid-cols-3 gap-2">
-        <Stat label="Fields governed" value={LEAD_FIELDS.length} hint="× 4 roles = 56 rules" />
+        <Stat label="Fields governed" value={LEAD_FIELDS.length} hint={`× ${ROLES.length} roles = ${LEAD_FIELDS.length * ROLES.length} rules`} />
         <Stat
           label="Masked rules"
           value={ROLES.reduce((s, r) => s + Object.values(draft).filter((m) => m[r.key] === "MASKED").length, 0)}
@@ -347,38 +347,50 @@ export function FieldPermissionsPanel({
         ))}
       </div>
 
-      {/* ---------- live preview ---------- */}
-      <SectionCard
-        title="Preview as role"
-        icon={<Eye className="h-3.5 w-3.5" />}
-      >
-        <div className="flex flex-wrap gap-1.5">
+      {/* ---------- Preview as Role (matches Role Menu & Route Visibility Matrix strip) ---------- */}
+      <div className="rounded-xl border bg-slate-50/60 p-2.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="mr-1 flex items-center gap-1 text-[10px] font-bold uppercase tracking-wide text-muted-foreground">
+            <Eye className="h-3.5 w-3.5" /> Preview as Role
+          </span>
           {ROLES.map((r) => (
             <button
               key={r.key}
+              type="button"
               onClick={() => setPreviewRole(r.key)}
               className={cn(
-                "rounded-full border px-3 py-1.5 text-xs font-semibold transition",
-                mode === r.key ? "border-blue-500 bg-blue-50 text-blue-700" : "border-slate-200 bg-white text-slate-600",
+                "rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition",
+                mode === r.key ? "border-blue-300 bg-blue-50 text-blue-700" : "border-slate-200 bg-white text-slate-500 hover:bg-slate-50",
               )}
             >
               {r.label}
             </button>
           ))}
+          <span className="ml-auto text-[10px] text-muted-foreground">
+            {LEAD_FIELDS.filter((f) => (draft[f.key]?.[mode] ?? "VISIBLE") !== "HIDDEN").length} visible ·{" "}
+            {LEAD_FIELDS.filter((f) => (draft[f.key]?.[mode] ?? "VISIBLE") === "HIDDEN").length} hidden
+          </span>
         </div>
-        <div className="mt-3 space-y-1.5">
-          {LEAD_FIELDS.map((field) => {
-            const value: FieldMode = draft[field.key]?.[mode] ?? "VISIBLE";
-            return (
-              <div key={field.key} className="flex items-center gap-2 rounded-lg border p-2">
-                <span className={cn("h-2 w-2 shrink-0 rounded-full", MODE_META[value].dot)} />
-                <span className="min-w-0 flex-1 truncate text-xs font-medium">{field.label}</span>
-                <Badge className={cn("shrink-0 border", MODE_META[value].className)}>{MODE_META[value].label}</Badge>
-              </div>
-            );
-          })}
+        <div className="mt-2 flex flex-wrap gap-1.5">
+          {LEAD_FIELDS.filter((f) => (draft[f.key]?.[mode] ?? "VISIBLE") !== "HIDDEN").length === 0 ? (
+            <span className="text-[11px] text-muted-foreground">No fields visible for this role.</span>
+          ) : (
+            LEAD_FIELDS.filter((f) => (draft[f.key]?.[mode] ?? "VISIBLE") !== "HIDDEN").map((field) => {
+              const value: FieldMode = draft[field.key]?.[mode] ?? "VISIBLE";
+              return (
+                <span key={field.key} className="rounded-lg border bg-white px-2 py-1 text-[10px] font-semibold text-slate-700">
+                  {field.label}
+                  <span className="ml-1 font-mono text-[9px] text-muted-foreground">{field.key}</span>
+                  <span className={cn("ml-1 rounded px-1 py-px text-[8px] font-bold", MODE_META[value].className)}>{MODE_META[value].label}</span>
+                </span>
+              );
+            })
+          )}
         </div>
-      </SectionCard>
+        <p className="mt-2 text-[10px] text-muted-foreground">
+          Live preview only — hidden fields are completely omitted from that role&apos;s UI and API responses.
+        </p>
+      </div>
 
       {/* ---------- sticky save bar ---------- */}
       <div className="sticky bottom-16 z-30 flex flex-wrap items-center gap-2 rounded-xl border bg-white/95 p-2 shadow-lg backdrop-blur lg:bottom-4">

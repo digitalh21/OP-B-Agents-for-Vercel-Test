@@ -747,6 +747,10 @@ ALTER TABLE "profiles" ADD COLUMN IF NOT EXISTS "qualification_locked_by" uuid;
 ALTER TABLE "profiles" ADD COLUMN IF NOT EXISTS "qualification_locked_at" timestamp with time zone;
 CREATE UNIQUE INDEX IF NOT EXISTS "profiles_custom_user_id_uq" ON "profiles" ("custom_user_id");
 CREATE INDEX IF NOT EXISTS "idx_profiles_user" ON "profiles" ("user_id");
+-- profiles: one row per user — remove any duplicate rows (keep first), then
+-- guarantee the unique index the org-hierarchy upsert relies on for ON CONFLICT.
+DELETE FROM "profiles" a USING "profiles" b WHERE a."user_id" = b."user_id" AND a.ctid > b.ctid;
+CREATE UNIQUE INDEX IF NOT EXISTS profiles_user_id_unique_idx ON public.profiles (user_id);
 
 -- Backfill a short display ID (AGS-1001...) for every user that has no profile
 -- row yet, so the Digital ID Card never has to show a raw UUID. Deterministic
@@ -1239,19 +1243,33 @@ INSERT INTO "system_settings" ("key", "value") VALUES ('popup_type', 'maintenanc
 INSERT INTO "system_settings" ("key", "value") VALUES ('daily_click_quota', '50') ON CONFLICT ("key") DO NOTHING;
 
 -- --- leads: spec pipeline_status mirror of lead_status (auto-synced) ----------
-ALTER TABLE "leads" ADD COLUMN IF NOT EXISTS "pipeline_status" text GENERATED ALWAYS AS ("lead_status") STORED;
+ALTER TABLE "leads" ADD COLUMN IF NOT EXISTS "pipeline_status" text DEFAULT 'New';
 CREATE INDEX IF NOT EXISTS "idx_leads_pipeline_status" ON "leads" ("pipeline_status");
 
 -- --- leads: call-status spec (documented values + fast filtering) -------------
 ALTER TABLE "leads" ADD COLUMN IF NOT EXISTS "call_status" text DEFAULT 'New';
 CREATE INDEX IF NOT EXISTS "idx_leads_call_status" ON "leads" ("call_status");
-COMMENT ON COLUMN "leads"."call_status" IS 'Call statuses: New, In Process, Callback, No Response, Reject / Not Interest, Payment Approval, Closed Won, Archived, Lost / Returned to Pool';
-COMMENT ON COLUMN "leads"."lead_status" IS 'Pipeline statuses: Pool, New, Contacted, Follow-Up, Interested, Demo Scheduled, Negotiation, Closed Won, Closed Lost, Not Interested';
+COMMENT ON COLUMN "leads"."call_status" IS 'Call statuses: New, Pending, In Process, Callback, No Response, Reject / Not Interest, Payment Approval, Closed Won, Archived, Lost Lead';
+COMMENT ON COLUMN "leads"."lead_status" IS 'Pipeline statuses: Pool, New, Pending, Contacted, Follow-Up, Interested, Demo Scheduled, Negotiation, Payment Approval, Closed Won, Archived, Lost Lead, Not Interested';
 COMMENT ON COLUMN "leads"."pipeline_status" IS 'Mirror of lead_status kept in sync by leads_stage_alias_sync';
+COMMENT ON COLUMN "research_leads"."research_status" IS 'Workflow stages: FRESH (fresh_upload), RETURNED (returned_to_research), VERIFIED (verified_lead), READY_TO_ASSIGN (ready_to_assign), LOST_LEAD (lost_lead), SENT';
 
 -- --- leads: pool status + inline-edit role gates (spec values documented) ------
 ALTER TABLE "leads" ADD COLUMN IF NOT EXISTS "pool_status" text DEFAULT 'open';
-COMMENT ON COLUMN "leads"."pool_status" IS 'open = available in the pool; assigned = held by an agent';
+COMMENT ON COLUMN "leads"."pool_status" IS 'open = available in the pool, assigned = held by an agent';
+
+-- --- Return to Research & Assign to SYS workflow columns (additive only) -------
+ALTER TABLE "leads" ADD COLUMN IF NOT EXISTS "research_status" text DEFAULT 'FRESH';
+ALTER TABLE "leads" ADD COLUMN IF NOT EXISTS "returned_from_pipeline_at" timestamp with time zone;
+ALTER TABLE "leads" ADD COLUMN IF NOT EXISTS "returned_by" text;
+ALTER TABLE "pipeline_leads" ADD COLUMN IF NOT EXISTS "research_status" text;
+ALTER TABLE "pipeline_leads" ADD COLUMN IF NOT EXISTS "returned_from_pipeline_at" timestamp with time zone;
+ALTER TABLE "pipeline_leads" ADD COLUMN IF NOT EXISTS "returned_by" text;
+ALTER TABLE "research_leads" ADD COLUMN IF NOT EXISTS "returned_from_pipeline_at" timestamp with time zone;
+ALTER TABLE "research_leads" ADD COLUMN IF NOT EXISTS "returned_by" text;
+CREATE INDEX IF NOT EXISTS "idx_leads_research_status" ON "leads" ("research_status");
+CREATE INDEX IF NOT EXISTS "idx_pipeline_leads_research_status" ON "pipeline_leads" ("research_status");
+CREATE INDEX IF NOT EXISTS "idx_research_leads_returned_at" ON "research_leads" ("returned_from_pipeline_at");
 
 -- --- auto_sync_config: JSONB auto-sync scheduler + module matrix ----------------
 INSERT INTO "system_settings" ("key", "value")
@@ -1268,6 +1286,27 @@ INSERT INTO "system_settings" ("key", "value") VALUES ('leadsheet_edit_roles', '
 ALTER TABLE "pipeline_leads" ADD COLUMN IF NOT EXISTS "pipeline_status" text DEFAULT 'New';
 ALTER TABLE "pipeline_leads" ADD COLUMN IF NOT EXISTS "call_status" text DEFAULT 'Pending';
 ALTER TABLE "pipeline_leads" ADD COLUMN IF NOT EXISTS "pool_status" text DEFAULT 'open';
+ALTER TABLE "pipeline_leads" ALTER COLUMN "rating" TYPE numeric(3, 2);
+
+INSERT INTO "pipeline_leads" (
+  "lead_code", "business_name", "contact_name", "title", "phone", "mobile_no", "phone_normalized",
+  "city_keyword", "city", "gmap_link", "opens_at", "website_status", "website", "website_url",
+  "service_status", "status_service", "call_status", "lead_status", "pipeline_status", "lead_close_amount",
+  "status", "assigned_agent_id", "rating", "reviews", "reviews_count", "niche_category", "niche_id"
+)
+SELECT
+  c."lead_code", c."title", c."title", c."title", coalesce(c."mobile_no", ''), c."mobile_no", c."normalized_phone",
+  c."city_keyword", c."city_keyword", c."gmap_link", c."opens_at", c."website_status", c."website", c."website",
+  c."status_service", c."status_service", coalesce(c."call_status", 'New'), coalesce(c."lead_status", 'New'), coalesce(c."lead_status", 'New'), coalesce(c."lead_close_amount", 0),
+  'NEW',
+  CASE WHEN c."assigned_agent_id"::text ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN c."assigned_agent_id"::uuid ELSE NULL END,
+  coalesce(c."rating", 0), coalesce(c."reviews", 0), coalesce(c."reviews", 0), c."niche_or_category",
+  (SELECT n."id" FROM "niches" n WHERE lower(n."name") = lower(c."niche_or_category") LIMIT 1)
+FROM "leads" c
+WHERE c."lead_code" IS NOT NULL
+  AND coalesce(c."research_status", '') NOT IN ('RETURNED', 'RETURN_TO_RESEARCH_AND_ASSIGN_TO_SYS')
+  AND coalesce(c."pool_status", '') <> 'RETURNED_TO_RESEARCH'
+  AND NOT EXISTS (SELECT 1 FROM "pipeline_leads" p WHERE p."lead_code" = c."lead_code");
 
 -- --- profiles: org-level role + reporting line (additive, idempotent) --------
 ALTER TABLE "profiles" ADD COLUMN IF NOT EXISTS "role" text DEFAULT 'AGENT';
@@ -1285,6 +1324,14 @@ INSERT INTO "system_settings" ("key", "value") VALUES ('nav_layout', '') ON CONF
 INSERT INTO "system_settings" ("key", "value") VALUES ('role_menu_visibility', '') ON CONFLICT ("key") DO NOTHING;
 INSERT INTO "system_settings" ("key", "value") VALUES ('profile_hierarchy_visibility', '{"admin":true,"manager":true,"teamLead":true}') ON CONFLICT ("key") DO NOTHING;
 INSERT INTO "system_settings" ("key", "value") VALUES ('org_profile_visibility', '{"admin":true,"manager":true,"teamLead":true}') ON CONFLICT ("key") DO NOTHING;
+INSERT INTO "system_settings" ("key", "value") VALUES ('automation_cron_config', '{"assignReadyToAssign":true,"unassignUntouchedNew":true,"cycleRejectedLeads":true,"archiveApprovedDeals":true,"closeStaleDialers":true,"routeLostLeadsToResearch":true}') ON CONFLICT ("key") DO NOTHING;
+INSERT INTO "system_settings" ("key", "value") VALUES ('auto_schedule_config', '{"enabled":false,"frequency":"daily","runTime":"00:00","timezone":"Asia/Kolkata","rules":{"assignReadyToAssign":true,"unassignUntouchedNew":true,"cycleRejectedLeads":true,"archiveApprovedDeals":true,"closeStaleDialers":true,"routeLostLeadsToResearch":true}}') ON CONFLICT ("key") DO NOTHING;
+
+-- --- normalize legacy 'Lost / Returned to Pool' labels to 'Lost Lead' ---------
+UPDATE "leads" SET "call_status" = 'Lost Lead' WHERE lower(coalesce("call_status", '')) = 'lost / returned to pool';
+UPDATE "leads" SET "lead_status" = 'Lost Lead' WHERE lower(coalesce("lead_status", '')) = 'lost / returned to pool';
+UPDATE "pipeline_leads" SET "call_status" = 'Lost Lead' WHERE lower(coalesce("call_status", '')) = 'lost / returned to pool';
+UPDATE "pipeline_leads" SET "lead_status" = 'Lost Lead' WHERE lower(coalesce("lead_status", '')) = 'lost / returned to pool';
 
 -- --- one read-only reporting view over EVERY request queue (non-destructive)
 CREATE OR REPLACE VIEW "lead_submissions" AS
@@ -1299,6 +1346,29 @@ CREATE OR REPLACE VIEW "lead_submissions" AS
   UNION ALL
   SELECT 'LEAD_ERROR'::text, e.id, e.user_id, 'LEAD_ERROR'::text, e.status, e.lead_id, e.details::text, e.created_at
     FROM "lead_error_reports" e;
+
+-- --- Assignment history, cron execution logs & daily limits (additive only) ---
+ALTER TABLE "lead_history" ADD COLUMN IF NOT EXISTS "assigned_to" uuid;
+ALTER TABLE "lead_history" ADD COLUMN IF NOT EXISTS "assigned_by" uuid;
+ALTER TABLE "lead_history" ADD COLUMN IF NOT EXISTS "assigned_at" timestamp with time zone;
+ALTER TABLE "lead_history" ADD COLUMN IF NOT EXISTS "old_status" text;
+ALTER TABLE "lead_history" ADD COLUMN IF NOT EXISTS "new_status" text;
+CREATE INDEX IF NOT EXISTS "lead_history_assigned_idx" ON "lead_history" ("assigned_to");
+ALTER TABLE "leads" ADD COLUMN IF NOT EXISTS "assigned_at" timestamp with time zone;
+ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "daily_lead_limit" integer;
+UPDATE "users" SET "daily_lead_limit" = 40 WHERE "daily_lead_limit" IS NULL AND "daily_lead_quota" IS NULL AND "role" = 'AGENT';
+CREATE TABLE IF NOT EXISTS "cron_execution_logs" (
+  "id" serial PRIMARY KEY NOT NULL,
+  "run_type" text DEFAULT 'FULL' NOT NULL,
+  "rules_ran" jsonb DEFAULT '[]' NOT NULL,
+  "total_processed" integer DEFAULT 0 NOT NULL,
+  "breakdown" jsonb DEFAULT '{}' NOT NULL,
+  "triggered_by" uuid,
+  "triggered_by_name" text,
+  "triggered_by_role" text,
+  "created_at" timestamp with time zone DEFAULT now() NOT NULL
+);
+CREATE INDEX IF NOT EXISTS "idx_cron_execution_created" ON "cron_execution_logs" ("created_at");
 
 -- --- PostgREST schema cache reload so the REST API sees new columns ---------
 NOTIFY pgrst, 'reload schema';

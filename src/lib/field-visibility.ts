@@ -1,6 +1,29 @@
 import { sql } from "drizzle-orm";
 import { db } from "@/db";
-import { LEAD_FIELDS, canonicalFieldKey, type FieldMode, type RoleKey } from "@/lib/fields";
+import { LEAD_FIELDS, canonicalFieldKey, normalizeFieldRole, type FieldMode, type RoleKey } from "@/lib/fields";
+
+export { normalizeFieldRole };
+
+/**
+ * Resolves the effective Role Field Visibility Matrix role for a signed-in user,
+ * honouring the org refinement in profiles.role / users.org_level
+ * (SUPER_ADMIN and TEAM_LEAD refine the coarse ADMIN / MANAGER roles).
+ */
+export async function fieldRoleForUser(user: { id: string; role: string }): Promise<RoleKey> {
+  try {
+    const rows = await db.execute<{ profile_role: string | null; org_level: string | null }>(sql`
+      select p."role" as profile_role, u."org_level" as org_level
+      from "users" u
+      left join "profiles" p on p."user_id" = u."id"
+      where u."id" = ${user.id}
+      limit 1
+    `);
+    const row = rows.rows[0];
+    return normalizeFieldRole(user.role, row?.profile_role ?? row?.org_level ?? null);
+  } catch {
+    return normalizeFieldRole(user.role);
+  }
+}
 
 export type FieldPolicy = Record<string, Record<string, FieldMode>>;
 
@@ -44,10 +67,20 @@ export async function getFieldPolicy(): Promise<FieldPolicy> {
 export function modeFor(policy: FieldPolicy, fieldKey: string, role: string): FieldMode {
   const canonical = canonicalFieldKey(fieldKey);
   const entry = policy[canonical];
-  const mode = entry?.[role];
+  const roleKey = normalizeFieldRole(role);
+  // Direct rule, then hierarchy fallbacks (Super Admin -> Admin, Team Lead -> Manager).
+  const mode =
+    entry?.[roleKey] ??
+    (roleKey === "SUPER_ADMIN" ? entry?.["ADMIN"] : undefined) ??
+    (roleKey === "TEAM_LEAD" ? entry?.["MANAGER"] : undefined);
   if (mode) return mode;
   const field = LEAD_FIELDS.find((f) => f.key === canonical);
-  return (field?.defaults[role as RoleKey] ?? "VISIBLE") as FieldMode;
+  return (field?.defaults[roleKey] ?? "VISIBLE") as FieldMode;
+}
+
+/** Field keys (canonical) that are NOT hidden for a role — the strict allow-list. */
+export function visibleFieldKeys(policy: FieldPolicy, role: string): string[] {
+  return LEAD_FIELDS.filter((f) => modeFor(policy, f.key, role) !== "HIDDEN").map((f) => f.key);
 }
 
 /* ------------------------------ masking ------------------------------ */
@@ -105,7 +138,9 @@ export function projectLead(lead: Record<string, unknown>) {
 
 /**
  * Applies the admin visibility matrix to a single projected lead.
- * HIDDEN keys are removed, MASKED keys are obfuscated in place.
+ * STRICT enforcement: HIDDEN keys are completely omitted from the result
+ * (no key, no null placeholder, no flag) so hidden fields never reach the UI
+ * or the API response for that role. MASKED keys are obfuscated in place.
  */
 export function applyFieldPolicy<T extends Record<string, unknown>>(
   projected: T,
@@ -114,12 +149,11 @@ export function applyFieldPolicy<T extends Record<string, unknown>>(
 ): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [rawKey, rawValue] of Object.entries(projected)) {
-    const key = rawKey.endsWith("__hidden") || rawKey.endsWith("__masked") ? rawKey : canonicalFieldKey(rawKey);
+    if (rawKey.endsWith("__hidden") || rawKey.endsWith("__masked")) continue;
+    const key = canonicalFieldKey(rawKey);
     if (Object.prototype.hasOwnProperty.call(out, key)) continue;
     const mode = modeFor(policy, key, role);
     if (mode === "HIDDEN") {
-      out[key] = null;
-      out[`${key}__hidden`] = true;
       continue;
     }
     if (mode === "MASKED") {

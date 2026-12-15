@@ -132,6 +132,16 @@ export function PlatformPagesManager() {
 
   return (
     <div className="space-y-3">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-bold text-slate-900">Platform Pages &amp; Menu Manager</h1>
+          <p className="mt-0.5 text-sm text-slate-500">Drag pages to reorder the sidebar, rename, re-icon and control visibility</p>
+        </div>
+        <Button size="sm" className="gap-1.5 rounded-lg bg-blue-500 px-4 py-2 text-sm font-bold text-white shadow-sm hover:bg-blue-600" onClick={() => void save()} disabled={!canEdit || saving}>
+          {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />} Save Menu Layout
+        </Button>
+      </div>
+
       <SectionCard
         title="Platform Pages & Menu Manager"
         icon={<GripVertical className="h-3.5 w-3.5" />}

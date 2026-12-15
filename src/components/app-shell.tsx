@@ -138,6 +138,14 @@ export function AppShell({
   const pathname = usePathname();
   const router = useRouter();
   const [drawer, setDrawer] = useState(false);
+
+  // Lock body scroll while the mobile drawer is open.
+  useEffect(() => {
+    document.body.style.overflow = drawer ? "hidden" : "";
+    return () => {
+      document.body.style.overflow = "";
+    };
+  }, [drawer]);
   const [moreOpen, setMoreOpen] = useState(false);
   const [notifications, setNotifications] = useState<Array<{ id: number; title: string; body: string; createdAt: string }>>([]);
   /**
@@ -508,7 +516,7 @@ export function AppShell({
           <p className="truncate text-[13px] font-extrabold leading-tight tracking-tight">Auto Growth Systems</p>
           <p className="truncate text-[10px] font-medium text-muted-foreground">Telecalling CRM &amp; HR</p>
         </div>
-        <button className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg lg:hidden" onClick={() => setDrawer(false)} aria-label="Close menu">
+        <button className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-lg lg:hidden" onClick={() => setDrawer(false)} aria-label="Close menu">
           <X className="h-5 w-5" />
         </button>
       </div>
@@ -572,7 +580,7 @@ export function AppShell({
 
         <div className="flex min-w-0 flex-1 flex-col">
           <header className="sticky top-0 z-30 flex items-center gap-1.5 border-b bg-white/95 px-2 py-2 backdrop-blur sm:gap-2 sm:px-4 lg:px-6">
-            <Button variant="ghost" size="icon" className="shrink-0 lg:hidden" onClick={() => setDrawer(true)} aria-label="Menu">
+            <Button variant="ghost" size="icon" className="min-h-[44px] min-w-[44px] shrink-0 lg:hidden" onClick={() => setDrawer(true)} aria-label="Menu">
               <Menu className="h-5 w-5" />
             </Button>
             <div className="min-w-0 flex-1">

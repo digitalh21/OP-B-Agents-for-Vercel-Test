@@ -137,6 +137,9 @@ export async function edgeSessionUser(request: Request): Promise<EdgeUser | null
     if (viaRest) return viaRest;
     return viaBridge(request);
   }
-  if ((process.env.AUTH_BYPASS_ROLE ?? "").trim()) return viaBridge(request);
+  const hasSessionCookie = Boolean(parseCookies(request.headers.get("cookie"))[SESSION_COOKIE]);
+  if (hasSessionCookie || (process.env.AUTH_BYPASS_ROLE ?? "").trim()) {
+    return viaBridge(request);
+  }
   return null;
 }
