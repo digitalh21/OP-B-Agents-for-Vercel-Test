@@ -659,7 +659,7 @@ export function BroadcastsPanel() {
       </div>
 
       {/* ---------- segmented tabs ---------- */}
-      <div role="tablist" aria-label="Banners and popups views" className="rounded-2xl border border-slate-200 bg-white p-1.5 shadow-sm">
+      <div role="tablist" aria-label="Banners and popups views" className="rounded-2xl bg-slate-100 p-1.5">
         <div className="grid grid-cols-1 gap-1 sm:grid-cols-3">
           {(
             [
@@ -674,8 +674,8 @@ export function BroadcastsPanel() {
               aria-selected={tab === t.key}
               onClick={() => setTab(t.key)}
               className={cn(
-                "flex h-11 items-center justify-center gap-2 rounded-xl px-4 text-xs font-bold transition sm:text-sm",
-                tab === t.key ? "bg-blue-700 text-white shadow-sm" : "text-slate-500 hover:bg-slate-50 hover:text-slate-800",
+                "flex h-11 items-center justify-center gap-2 rounded-xl px-4 text-sm font-semibold transition",
+                tab === t.key ? "bg-blue-600 text-white shadow-sm" : "text-slate-600 hover:bg-white/70 hover:text-slate-900",
               )}
             >
               <t.icon className="h-4 w-4" /> {t.label}
@@ -799,34 +799,36 @@ export function BroadcastsPanel() {
       ) : tab === "templates" ? (
         <div className="rounded-2xl border border-slate-200 bg-white shadow-sm">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 px-4 py-3 sm:px-5">
-            <p className="flex items-center gap-2 text-[11px] font-bold uppercase tracking-wider text-slate-500">
-              <FileText className="h-3.5 w-3.5" /> Broadcast Templates
+            <p className="flex items-center gap-2 text-sm font-bold uppercase tracking-wide text-slate-700">
+              <FileText className="h-4 w-4 text-slate-500" /> Broadcast Templates
             </p>
-            <Button size="sm" onClick={openTplCreate} className="h-9 gap-1.5 rounded-xl bg-blue-700 text-white shadow-sm hover:bg-blue-800">
+            <Button size="sm" onClick={openTplCreate} className="h-10 gap-1.5 rounded-lg bg-blue-600 px-4 text-sm font-semibold text-white shadow-sm hover:bg-blue-700">
               <Plus className="h-4 w-4" /> New template
             </Button>
           </div>
           <div className="p-3 sm:p-4">
           {/* ---- 4 mode pills ---- */}
-          <div className="mb-3 inline-flex max-w-full flex-wrap items-center gap-1 overflow-x-auto rounded-full border border-slate-200 bg-slate-100 p-1">
-            {TEMPLATE_MODES.map((m) => {
-              const n = templates.filter((t) => (t.mode ?? "SINGLE") === m.key).length;
-              const active = tplMode === m.key;
-              return (
-                <button
-                  key={m.key}
-                  type="button"
-                  aria-pressed={active}
-                  onClick={() => setTplMode(m.key)}
-                  className={cn(
-                    "rounded-full px-4 py-1.5 text-[10px] font-bold transition",
-                    active ? "bg-blue-700 text-white shadow-sm" : "text-slate-600 hover:text-slate-900",
-                  )}
-                >
-                  {m.label} ({n})
-                </button>
-              );
-            })}
+          <div className="mb-4 flex overflow-x-auto no-scrollbar">
+            <div className="inline-flex min-w-max items-center gap-1 rounded-xl bg-slate-100 p-1">
+              {TEMPLATE_MODES.map((m) => {
+                const n = templates.filter((t) => (t.mode ?? "SINGLE") === m.key).length;
+                const active = tplMode === m.key;
+                return (
+                  <button
+                    key={m.key}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setTplMode(m.key)}
+                    className={cn(
+                      "whitespace-nowrap rounded-lg px-5 py-2.5 text-sm font-semibold transition",
+                      active ? "bg-blue-600 text-white shadow-sm" : "text-slate-700 hover:bg-white/70 hover:text-slate-900",
+                    )}
+                  >
+                    {m.label} ({n})
+                  </button>
+                );
+              })}
+            </div>
           </div>
 
           {visibleTemplates.length === 0 && !loading ? (
