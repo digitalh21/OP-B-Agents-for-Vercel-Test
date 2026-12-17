@@ -17,6 +17,8 @@
  * cookie beyond the user id.
  */
 
+import { internalOrigin } from "@/lib/edge-bridge";
+
 export type EdgeRole = "ADMIN" | "HR" | "MANAGER" | "AGENT";
 export type EdgeUser = { id: string; name: string; email: string; role: EdgeRole };
 
@@ -109,7 +111,7 @@ async function viaPostgrest(userId: string): Promise<EdgeUser | null> {
 /** Same-origin call into the Node bridge, which runs the normal `getSessionUser()`. */
 async function viaBridge(request: Request): Promise<EdgeUser | null> {
   try {
-    const url = new URL("/api/internal/side-effects", request.url);
+    const url = new URL("/api/internal/side-effects", internalOrigin(request));
     const res = await fetch(url, {
       method: "POST",
       headers: { "content-type": "application/json", cookie: request.headers.get("cookie") ?? "" },

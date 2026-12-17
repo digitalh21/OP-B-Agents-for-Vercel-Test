@@ -295,6 +295,20 @@ CREATE TABLE IF NOT EXISTS "notifications" (
 	"read_at" timestamp with time zone,
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL
 );
+ALTER TABLE "notifications" ADD COLUMN IF NOT EXISTS "type" text DEFAULT 'SYSTEM' NOT NULL;
+ALTER TABLE "notifications" ADD COLUMN IF NOT EXISTS "is_read" boolean DEFAULT false NOT NULL;
+ALTER TABLE "notifications" ADD COLUMN IF NOT EXISTS "seen_at" timestamp with time zone;
+ALTER TABLE "notifications" ADD COLUMN IF NOT EXISTS "metadata" jsonb DEFAULT '{}'::jsonb;
+UPDATE "notifications" SET "is_read" = true, "seen_at" = COALESCE("seen_at", "read_at") WHERE "read_at" IS NOT NULL AND "is_read" = false;
+
+CREATE TABLE IF NOT EXISTS "notification_receipts" (
+	"id" serial PRIMARY KEY NOT NULL,
+	"notification_id" integer NOT NULL,
+	"user_id" uuid NOT NULL,
+	"seen_at" timestamp with time zone DEFAULT now() NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS "notification_receipts_uq" ON "notification_receipts" ("notification_id", "user_id");
+CREATE INDEX IF NOT EXISTS "notification_receipts_user_idx" ON "notification_receipts" ("user_id");
 
 CREATE TABLE IF NOT EXISTS "system_settings" (
 	"id" serial PRIMARY KEY NOT NULL,

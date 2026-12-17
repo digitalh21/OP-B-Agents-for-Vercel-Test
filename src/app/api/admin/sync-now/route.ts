@@ -77,6 +77,120 @@ export async function POST(request: Request) {
           ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "daily_lead_limit" integer;
           CREATE TABLE IF NOT EXISTS "cron_execution_logs" ("id" serial PRIMARY KEY NOT NULL, "run_type" text DEFAULT 'FULL' NOT NULL, "rules_ran" jsonb DEFAULT '[]' NOT NULL, "total_processed" integer DEFAULT 0 NOT NULL, "breakdown" jsonb DEFAULT '{}' NOT NULL, "triggered_by" uuid, "triggered_by_name" text, "triggered_by_role" text, "created_at" timestamp with time zone DEFAULT now() NOT NULL);
           CREATE INDEX IF NOT EXISTS "idx_cron_execution_created" ON "cron_execution_logs" ("created_at");
+
+          -- Banners & Popups / Broadcasts (idempotent, zero destructive DROP)
+          CREATE TABLE IF NOT EXISTS "broadcasts" (
+            "id" serial PRIMARY KEY NOT NULL,
+            "title" text NOT NULL,
+            "body" text NOT NULL,
+            "image_url" text,
+            "kind" text DEFAULT 'POPUP' NOT NULL,
+            "audience_role" text DEFAULT 'AGENT' NOT NULL,
+            "target_user_id" uuid,
+            "require_acknowledgment" boolean DEFAULT true NOT NULL,
+            "is_active" boolean DEFAULT true NOT NULL,
+            "created_by" uuid,
+            "created_at" timestamp with time zone DEFAULT now() NOT NULL,
+            "expires_at" timestamp with time zone
+          );
+          CREATE TABLE IF NOT EXISTS "broadcast_templates" (
+            "id" serial PRIMARY KEY NOT NULL,
+            "title" text NOT NULL,
+            "body" text NOT NULL,
+            "image_url" text,
+            "audio_url" text,
+            "kind" text DEFAULT 'POPUP' NOT NULL,
+            "created_by" uuid,
+            "updated_by" uuid,
+            "created_at" timestamp with time zone DEFAULT now() NOT NULL,
+            "updated_at" timestamp with time zone DEFAULT now() NOT NULL
+          );
+          CREATE TABLE IF NOT EXISTS "broadcast_schedules" (
+            "id" serial PRIMARY KEY NOT NULL,
+            "name" text NOT NULL,
+            "mode" text NOT NULL DEFAULT 'scheduled',
+            "audience_role" text NOT NULL DEFAULT 'AGENT',
+            "target_user_id" uuid,
+            "steps" jsonb NOT NULL DEFAULT '[]',
+            "display_format" text NOT NULL DEFAULT 'TEXT',
+            "image_url" text,
+            "audio_url" text,
+            "video_url" text,
+            "status" text NOT NULL DEFAULT 'active',
+            "created_by" uuid,
+            "created_at" timestamp with time zone DEFAULT now() NOT NULL,
+            "updated_at" timestamp with time zone DEFAULT now() NOT NULL
+          );
+          CREATE TABLE IF NOT EXISTS "broadcast_drip_steps" (
+            "id" serial PRIMARY KEY NOT NULL,
+            "campaign_id" text NOT NULL,
+            "campaign_name" text NOT NULL,
+            "mode" text DEFAULT 'ONE_OFF' NOT NULL,
+            "step_index" integer DEFAULT 1 NOT NULL,
+            "day_offset" integer DEFAULT 0 NOT NULL,
+            "run_at" timestamp with time zone,
+            "weekdays" text,
+            "time_of_day" text DEFAULT '10:00' NOT NULL,
+            "title" text NOT NULL,
+            "body" text NOT NULL,
+            "audience_role" text DEFAULT 'AGENT' NOT NULL,
+            "broadcast_type" text DEFAULT 'dismissible_popup' NOT NULL,
+            "target_user_id" uuid,
+            "status" text DEFAULT 'SCHEDULED' NOT NULL,
+            "sent_at" timestamp with time zone,
+            "broadcast_id" integer,
+            "last_error" text,
+            "created_by" uuid,
+            "created_at" timestamp with time zone DEFAULT now() NOT NULL,
+            "updated_at" timestamp with time zone DEFAULT now() NOT NULL
+          );
+          ALTER TABLE "broadcasts" ADD COLUMN IF NOT EXISTS "audio_url" text;
+          ALTER TABLE "broadcasts" ADD COLUMN IF NOT EXISTS "broadcast_type" text DEFAULT 'dismissible_popup' NOT NULL;
+          ALTER TABLE "broadcasts" ADD COLUMN IF NOT EXISTS "format" text DEFAULT 'TEXT';
+          ALTER TABLE "broadcasts" ADD COLUMN IF NOT EXISTS "is_persistent" boolean DEFAULT true NOT NULL;
+          ALTER TABLE "broadcasts" ADD COLUMN IF NOT EXISTS "media_type" text DEFAULT 'TEXT';
+          ALTER TABLE "broadcasts" ADD COLUMN IF NOT EXISTS "display_format" text DEFAULT 'TEXT' NOT NULL;
+          ALTER TABLE "broadcasts" ADD COLUMN IF NOT EXISTS "video_url" text;
+          ALTER TABLE "broadcasts" ADD COLUMN IF NOT EXISTS "scheduled_at" timestamp with time zone;
+          ALTER TABLE "broadcast_templates" ADD COLUMN IF NOT EXISTS "category" text DEFAULT 'GENERAL' NOT NULL;
+          ALTER TABLE "broadcast_templates" ADD COLUMN IF NOT EXISTS "is_system" boolean DEFAULT false NOT NULL;
+          ALTER TABLE "broadcast_templates" ADD COLUMN IF NOT EXISTS "media_type" text DEFAULT 'TEXT' NOT NULL;
+          ALTER TABLE "broadcast_templates" ADD COLUMN IF NOT EXISTS "mode" text DEFAULT 'SINGLE' NOT NULL;
+          ALTER TABLE "broadcast_templates" ADD COLUMN IF NOT EXISTS "steps" jsonb DEFAULT '[]' NOT NULL;
+          ALTER TABLE "broadcast_templates" ADD COLUMN IF NOT EXISTS "display_format" text DEFAULT 'TEXT' NOT NULL;
+          ALTER TABLE "broadcast_templates" ADD COLUMN IF NOT EXISTS "video_url" text;
+          ALTER TABLE "broadcast_drip_steps" ADD COLUMN IF NOT EXISTS "display_format" text DEFAULT 'TEXT' NOT NULL;
+          ALTER TABLE "broadcast_drip_steps" ADD COLUMN IF NOT EXISTS "image_url" text;
+          ALTER TABLE "broadcast_drip_steps" ADD COLUMN IF NOT EXISTS "audio_url" text;
+          ALTER TABLE "broadcast_drip_steps" ADD COLUMN IF NOT EXISTS "video_url" text;
+          CREATE INDEX IF NOT EXISTS "idx_broadcasts_scheduled" ON "broadcasts" ("scheduled_at");
+          CREATE INDEX IF NOT EXISTS "idx_broadcast_schedules_status" ON "broadcast_schedules" ("status");
+          CREATE INDEX IF NOT EXISTS "idx_broadcast_schedules_mode" ON "broadcast_schedules" ("mode");
+          CREATE INDEX IF NOT EXISTS "idx_drip_campaign" ON "broadcast_drip_steps" ("campaign_id");
+          CREATE INDEX IF NOT EXISTS "idx_drip_status_run" ON "broadcast_drip_steps" ("status", "run_at");
+          CREATE INDEX IF NOT EXISTS "idx_drip_mode" ON "broadcast_drip_steps" ("mode");
+          -- Compatibility alias requested by ops (broadcasts == banners_popups)
+          CREATE OR REPLACE VIEW "banners_popups" AS SELECT * FROM "broadcasts";
+
+          -- Notifications (Seen / Not Seen + metadata)
+          ALTER TABLE "notifications" ADD COLUMN IF NOT EXISTS "type" text DEFAULT 'SYSTEM' NOT NULL;
+          ALTER TABLE "notifications" ADD COLUMN IF NOT EXISTS "is_read" boolean DEFAULT false NOT NULL;
+          ALTER TABLE "notifications" ADD COLUMN IF NOT EXISTS "seen_at" timestamp with time zone;
+          ALTER TABLE "notifications" ADD COLUMN IF NOT EXISTS "metadata" jsonb DEFAULT '{}'::jsonb;
+          UPDATE "notifications" SET "is_read" = true, "seen_at" = COALESCE("seen_at", "read_at") WHERE "read_at" IS NOT NULL AND "is_read" = false;
+          CREATE TABLE IF NOT EXISTS "notification_receipts" (
+            "id" serial PRIMARY KEY NOT NULL,
+            "notification_id" integer NOT NULL,
+            "user_id" uuid NOT NULL,
+            "seen_at" timestamp with time zone DEFAULT now() NOT NULL
+          );
+          CREATE UNIQUE INDEX IF NOT EXISTS "notification_receipts_uq" ON "notification_receipts" ("notification_id", "user_id");
+          CREATE INDEX IF NOT EXISTS "notification_receipts_user_idx" ON "notification_receipts" ("user_id");
+
+          -- Profiles / org (Team Lead & reports_to) + unique user_id index
+          ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "reporting_to_id" uuid;
+          ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "org_level" text;
+          CREATE UNIQUE INDEX IF NOT EXISTS "profiles_user_id_uq" ON "profiles" ("user_id");
         `),
       );
       schemaSync = { ok: true, ms: Date.now() - t0, error: null };
@@ -147,6 +261,30 @@ export async function POST(request: Request) {
 
     /* ---- 4. stamp the sync time ---- */
     const syncedAt = new Date();
+
+    /* ---- 4b. persist broadcast/banner KPI counts snapshot to system_settings ---- */
+    try {
+      const kpi = await db.execute(sql`
+        select
+          (select count(*)::int from broadcasts) as total,
+          (select count(*)::int from broadcasts where is_active = true and (expires_at is null or expires_at > now())) as active,
+          (select count(*)::int from broadcasts where is_active = true and broadcast_type in ('strict_lock','management_lock') and (expires_at is null or expires_at > now())) as mandatory,
+          (select count(*)::int from broadcast_templates) as templates
+      `);
+      const row = (kpi.rows[0] ?? null) as { total?: number; active?: number; mandatory?: number; templates?: number } | null;
+      if (row) {
+        const snap = JSON.stringify({
+          total: Number(row.total ?? 0),
+          active: Number(row.active ?? 0),
+          mandatory: Number(row.mandatory ?? 0),
+          templates: Number(row.templates ?? 0),
+          syncedAt: syncedAt.toISOString(),
+        });
+        await setSetting("broadcast_kpi_counts", snap, staff.id);
+      }
+    } catch {
+      // non-fatal: KPI snapshot is best-effort
+    }
     await setSetting("last_synced_at", syncedAt.toISOString(), staff.id);
     invalidateSettings();
 

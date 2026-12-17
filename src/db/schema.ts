@@ -452,12 +452,31 @@ export const notifications = pgTable("notifications", {
   id: serial("id").primaryKey(),
   title: text("title").notNull(),
   body: text("body").notNull(),
+  type: text("type").notNull().default("SYSTEM"),
   audienceRole: text("audience_role").notNull().default("ALL"),
   targetUserId: uuid("target_user_id"),
   sentBy: uuid("sent_by"),
+  isRead: boolean("is_read").notNull().default(false),
   readAt: timestamp("read_at", { withTimezone: true }),
+  seenAt: timestamp("seen_at", { withTimezone: true }),
+  metadata: jsonb("metadata").$type<Record<string, unknown>>().default({}),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
 });
+
+/** Per-user seen receipts (supports audience/role broadcasts being seen independently per user). */
+export const notificationReceipts = pgTable(
+  "notification_receipts",
+  {
+    id: serial("id").primaryKey(),
+    notificationId: integer("notification_id").notNull(),
+    userId: uuid("user_id").notNull(),
+    seenAt: timestamp("seen_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [
+    uniqueIndex("notification_receipts_uq").on(t.notificationId, t.userId),
+    index("notification_receipts_user_idx").on(t.userId),
+  ],
+);
 
 /* ------------------------------------------------------------------ */
 /* Live time tracking (Page Visibility API synced every 60s)           */

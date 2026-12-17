@@ -1,16 +1,19 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
+import Link from "next/link";
 import {
   AlertTriangle,
   Bell,
   BellRing,
   CheckCheck,
   ClipboardList,
+  ExternalLink,
   Loader2,
   Megaphone,
   Settings2,
   ShieldAlert,
+  X,
 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -23,9 +26,13 @@ type Notice = {
   id: number;
   title: string;
   body: string;
+  type?: string;
   audienceRole: string;
   createdAt: string;
   readAt: string | null;
+  seenAt?: string | null;
+  isRead?: boolean;
+  metadata?: Record<string, unknown> | null;
 };
 
 type Broadcast = {
@@ -54,10 +61,19 @@ const KIND_META: Record<string, { label: string; icon: typeof Bell; className: s
   task: { label: "Task", icon: ClipboardList, className: "bg-amber-50 text-amber-700 border-amber-200" },
 };
 
+function metaFor(n: Notice) {
+  const t = (n.type ?? "").toUpperCase();
+  if (t === "BROADCAST" || /broadcast|announce|popup/i.test(n.title)) return KIND_META.broadcast;
+  if (t === "ALERT" || /error|alert|reject/i.test(n.title)) return KIND_META.alert;
+  if (t === "TASK" || /approval|ticket|lead|task/i.test(n.title)) return KIND_META.task;
+  if (/system|cron|cleanup|schema|sync/i.test(n.title)) return KIND_META.system;
+  return KIND_META.system;
+}
+
 /**
  * Notification Center.
- * Opens as a full popup modal from the bell icon — alerts, broadcasts, system
- * updates and task reminders in one place. Replaces the old passive banner sheet.
+ * Opens as a full popup from the bell icon. Each notification opens a detail
+ * popup and is marked Seen automatically. No "mark all" action.
  */
 export function NotificationCenter({ isStaff, onChanged }: { isStaff: boolean; onChanged?: () => void }) {
   const [open, setOpen] = useState(false);
@@ -67,11 +83,12 @@ export function NotificationCenter({ isStaff, onChanged }: { isStaff: boolean; o
   const [tab, setTab] = useState<"all" | "broadcasts" | "tasks">("all");
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [selected, setSelected] = useState<Notice | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
     const [n, b] = await Promise.all([
-      fetch("/api/notifications").then((r) => (r.ok ? r.json() : null)).catch(() => null),
+      fetch("/api/notifications", { cache: "no-store" }).then((r) => (r.ok ? r.json() : null)).catch(() => null),
       fetch("/api/broadcasts").then((r) => (r.ok ? r.json() : null)).catch(() => null),
     ]);
     setNotices((n?.rows as Notice[]) ?? []);
@@ -105,18 +122,25 @@ export function NotificationCenter({ isStaff, onChanged }: { isStaff: boolean; o
     void load();
   }, [load]);
 
-  const unread = notices.filter((n) => !n.readAt).length;
+  const unread = notices.filter((n) => !(n.isRead || n.readAt || n.seenAt)).length;
   const pendingBroadcasts = broadcasts.filter((b) => b.requireAcknowledgment && !b.acknowledgedAt).length;
 
-  async function markAllRead() {
-    setBusy(true);
-    const res = await fetch("/api/notifications", { method: "PATCH" });
-    if (res.ok) {
-      toast.success("All alerts marked read");
-      await load();
-      onChanged?.();
-    } else toast.error("Could not update");
-    setBusy(false);
+  async function markSeen(n: Notice) {
+    if (n.isRead || n.readAt || n.seenAt) return;
+    const now = new Date().toISOString();
+    setNotices((prev) => prev.map((x) => (x.id === n.id ? { ...x, isRead: true, readAt: now, seenAt: now } : x)));
+    setSelected((cur) => (cur && cur.id === n.id ? { ...cur, isRead: true, readAt: now, seenAt: now } : cur));
+    await fetch("/api/notifications", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: n.id }),
+    }).catch(() => null);
+    onChanged?.();
+  }
+
+  async function openNotice(n: Notice) {
+    setSelected(n);
+    await markSeen(n);
   }
 
   async function ack(b: Broadcast) {
@@ -140,7 +164,7 @@ export function NotificationCenter({ isStaff, onChanged }: { isStaff: boolean; o
         variant="ghost"
         size="icon"
         className="relative shrink-0"
-        onClick={() => setOpen(true)}
+        onClick={() => { setOpen(true); void load(); }}
         aria-label="Notification center"
       >
         {unread || pendingBroadcasts ? <BellRing className="h-5 w-5 text-blue-600" /> : <Bell className="h-5 w-5" />}
@@ -153,7 +177,6 @@ export function NotificationCenter({ isStaff, onChanged }: { isStaff: boolean; o
 
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent className="sm:max-w-xl">
-          {/* header */}
           <div className="sticky top-0 z-10 border-b bg-white/95 p-4 backdrop-blur">
             <div className="flex items-center gap-2">
               <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-blue-600 text-white">
@@ -162,16 +185,13 @@ export function NotificationCenter({ isStaff, onChanged }: { isStaff: boolean; o
               <div className="min-w-0 flex-1">
                 <p className="text-sm font-bold">Notification Center</p>
                 <p className="text-[11px] text-muted-foreground">
-                  {unread} unread alert{unread === 1 ? "" : "s"}
+                  {unread} not seen{unread === 1 ? "" : ""}
                   {pendingBroadcasts ? ` · ${pendingBroadcasts} broadcast(s) need your response` : ""}
                 </p>
               </div>
-              <Button size="xs" variant="outline" disabled={busy || unread === 0} onClick={() => void markAllRead()}>
-                <CheckCheck className="h-3 w-3" /> Mark all read
-              </Button>
             </div>
 
-            <div className="mt-2 flex gap-1.5">
+            <div className="mt-2 flex gap-1.5 overflow-x-auto no-scrollbar">
               {([
                 ["all", `Alerts (${notices.length})`],
                 ["broadcasts", `Broadcasts (${broadcasts.length})`],
@@ -181,7 +201,7 @@ export function NotificationCenter({ isStaff, onChanged }: { isStaff: boolean; o
                   key={key}
                   onClick={() => setTab(key)}
                   className={cn(
-                    "rounded-full border px-3 py-1.5 text-[11px] font-semibold transition",
+                    "whitespace-nowrap rounded-full border px-3 py-1.5 text-[11px] font-semibold transition",
                     tab === key ? "border-blue-500 bg-blue-50 text-blue-700" : "border-slate-200 bg-white text-slate-600",
                   )}
                 >
@@ -191,14 +211,13 @@ export function NotificationCenter({ isStaff, onChanged }: { isStaff: boolean; o
             </div>
           </div>
 
-          <div className="space-y-2 p-4">
+          <div className="max-h-[60dvh] space-y-2 overflow-y-auto p-4">
             {loading ? (
               <p className="flex items-center justify-center gap-2 py-8 text-xs text-muted-foreground">
                 <Loader2 className="h-4 w-4 animate-spin" /> Loading…
               </p>
             ) : null}
 
-            {/* ---------- tasks ---------- */}
             {(tab === "all" || tab === "tasks") && tasks.length ? (
               <div className="space-y-1.5">
                 <p className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
@@ -208,7 +227,8 @@ export function NotificationCenter({ isStaff, onChanged }: { isStaff: boolean; o
                   <SecureLink
                     key={t.href + t.label}
                     href={t.href}
-                    className="flex items-center gap-2 rounded-xl border p-2.5 transition hover:bg-slate-50"
+                    className="flex min-h-[44px] items-center gap-2 rounded-xl border p-2.5 transition hover:bg-slate-50"
+                    onClick={() => setOpen(false)}
                   >
                     <span
                       className={cn(
@@ -228,33 +248,22 @@ export function NotificationCenter({ isStaff, onChanged }: { isStaff: boolean; o
               </div>
             ) : null}
 
-            {/* ---------- broadcasts ---------- */}
             {(tab === "all" || tab === "broadcasts") && broadcasts.length ? (
               <div className="space-y-1.5">
                 <p className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
                   <Megaphone className="h-3 w-3" /> Broadcast messages
                 </p>
                 {broadcasts.map((b) => (
-                  <div
-                    key={b.id}
-                    className={cn(
-                      "rounded-xl border p-2.5",
-                      b.requireAcknowledgment && !b.acknowledgedAt ? "border-amber-300 bg-amber-50/60" : "bg-white",
-                    )}
-                  >
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <p className="min-w-0 flex-1 truncate text-xs font-bold">{b.title}</p>
-                      <Badge variant={b.kind === "POPUP" ? "danger" : "default"}>{b.kind}</Badge>
-                    </div>
-                    <p className="mt-0.5 line-clamp-3 text-[11px] text-muted-foreground">{b.body}</p>
-                    {b.imageUrl ? (
-                      // eslint-disable-next-line @next/next/no-img-element
-                      <img src={b.imageUrl} alt="" className="mt-1.5 h-20 w-full rounded-lg border object-cover" />
-                    ) : null}
-                    <div className="mt-1 flex flex-wrap items-center justify-between gap-2">
-                      <span className="text-[10px] text-muted-foreground">
-                        {b.createdByName ?? "Management"} · {timeAgo(b.createdAt)}
-                      </span>
+                  <div key={b.id} className="rounded-xl border bg-white p-3">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="flex items-center gap-1.5 text-xs font-bold">
+                          <span className="truncate">{b.title}</span>
+                          <Badge variant={b.kind === "BANNER" ? "warn" : "default"}>{b.kind}</Badge>
+                        </p>
+                        <p className="mt-0.5 line-clamp-2 text-[11px] text-muted-foreground">{b.body}</p>
+                        <p className="mt-0.5 text-[10px] text-muted-foreground">{timeAgo(b.createdAt)}</p>
+                      </div>
                       {b.requireAcknowledgment ? (
                         b.acknowledgedAt ? (
                           <Badge variant="success">
@@ -272,30 +281,27 @@ export function NotificationCenter({ isStaff, onChanged }: { isStaff: boolean; o
               </div>
             ) : null}
 
-            {/* ---------- alerts ---------- */}
             {(tab === "all" || tab === "tasks") && !loading && notices.length === 0 && tasks.length === 0 ? (
               <div className="flex flex-col items-center gap-2 rounded-xl border border-dashed p-8 text-center">
                 <Bell className="h-6 w-6 text-slate-300" />
                 <p className="text-sm font-medium">You are all caught up</p>
-                <p className="max-w-xs text-xs text-muted-foreground">
-                  Alerts, broadcasts and task reminders will appear here.
-                </p>
+                <p className="max-w-xs text-xs text-muted-foreground">Alerts, broadcasts and task reminders will appear here.</p>
               </div>
             ) : null}
 
             {notices.map((n) => {
-              const meta = /error|alert|reject/i.test(n.title)
-                ? KIND_META.alert
-                : /broadcast|announce|popup/i.test(n.title)
-                  ? KIND_META.broadcast
-                  : /system|cron|cleanup|schema/i.test(n.title)
-                    ? KIND_META.system
-                    : KIND_META.task;
+              const meta = metaFor(n);
               const Icon = meta.icon;
+              const seen = Boolean(n.isRead || n.readAt || n.seenAt);
               return (
-                <div
+                <button
+                  type="button"
                   key={n.id}
-                  className={cn("rounded-xl border p-2.5", n.readAt ? "bg-white" : "border-blue-200 bg-blue-50/40")}
+                  onClick={() => void openNotice(n)}
+                  className={cn(
+                    "w-full rounded-xl border p-2.5 text-left transition hover:bg-slate-50",
+                    seen ? "bg-white" : "border-blue-200 bg-blue-50/40",
+                  )}
                 >
                   <div className="flex items-start gap-2">
                     <span className={cn("flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border", meta.className)}>
@@ -304,15 +310,19 @@ export function NotificationCenter({ isStaff, onChanged }: { isStaff: boolean; o
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5">
                         <p className="min-w-0 flex-1 truncate text-xs font-bold">{n.title}</p>
-                        {!n.readAt ? <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-blue-600" /> : null}
+                        {seen ? (
+                          <span className="shrink-0 rounded-full bg-slate-100 px-1.5 py-0.5 text-[9px] font-semibold text-slate-500">Seen</span>
+                        ) : (
+                          <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-blue-100 px-1.5 py-0.5 text-[9px] font-semibold text-blue-700">
+                            <span className="h-1.5 w-1.5 rounded-full bg-blue-600" /> Not seen
+                          </span>
+                        )}
                       </div>
-                      <p className="mt-0.5 text-[11px] text-muted-foreground">{n.body}</p>
-                      <p className="mt-0.5 text-[10px] text-muted-foreground">
-                        {timeAgo(n.createdAt)} · {dateTime(n.createdAt)}
-                      </p>
+                      <p className="mt-0.5 line-clamp-2 text-[11px] text-muted-foreground">{n.body}</p>
+                      <p className="mt-0.5 text-[10px] text-muted-foreground">{timeAgo(n.createdAt)} · {dateTime(n.createdAt)}</p>
                     </div>
                   </div>
-                </div>
+                </button>
               );
             })}
 
@@ -330,6 +340,73 @@ export function NotificationCenter({ isStaff, onChanged }: { isStaff: boolean; o
               </div>
             ) : null}
           </div>
+
+          <div className="border-t bg-slate-50/80 p-3">
+            <Link
+              href="/notifications"
+              onClick={() => setOpen(false)}
+              className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm font-semibold text-blue-700 transition hover:bg-blue-50"
+            >
+              Check all notifications <ExternalLink className="h-4 w-4" />
+            </Link>
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* ---- Notification detail popup ---- */}
+      <Dialog open={Boolean(selected)} onOpenChange={(v) => !v && setSelected(null)}>
+        <DialogContent className="sm:max-w-lg">
+          {selected ? (() => {
+            const meta = metaFor(selected);
+            const Icon = meta.icon;
+            const seen = Boolean(selected.isRead || selected.readAt || selected.seenAt);
+            const link = typeof selected.metadata?.href === "string" ? selected.metadata.href : null;
+            return (
+              <div className="p-5">
+                <div className="flex items-start gap-3">
+                  <span className={cn("flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border", meta.className)}>
+                    <Icon className="h-5 w-5" />
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <p className="text-base font-extrabold text-slate-900">{selected.title}</p>
+                      <span className={cn("rounded-full border px-2 py-0.5 text-[10px] font-semibold", meta.className)}>{meta.label}</span>
+                      {seen ? (
+                        <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-semibold text-slate-500">Seen</span>
+                      ) : (
+                        <span className="rounded-full bg-blue-100 px-2 py-0.5 text-[10px] font-semibold text-blue-700">Not seen</span>
+                      )}
+                    </div>
+                    <p className="mt-1 text-[11px] text-muted-foreground">
+                      {dateTime(selected.createdAt)} · {timeAgo(selected.createdAt)}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="mt-4 rounded-xl border bg-slate-50 p-4">
+                  <p className="whitespace-pre-wrap text-sm leading-relaxed text-slate-700">{selected.body}</p>
+                </div>
+
+                <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-[11px] text-muted-foreground">
+                    Source: {selected.audienceRole === "ALL" ? "System / Management" : selected.audienceRole}
+                  </p>
+                  <div className="flex items-center gap-2">
+                    {link ? (
+                      <Link
+                        href={link}
+                        onClick={() => { setSelected(null); setOpen(false); }}
+                        className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-2 text-xs font-semibold text-white hover:bg-blue-700"
+                      >
+                        Open related <ExternalLink className="h-3.5 w-3.5" />
+                      </Link>
+                    ) : null}
+                    <Button size="sm" variant="outline" onClick={() => setSelected(null)}>Close</Button>
+                  </div>
+                </div>
+              </div>
+            );
+          })() : null}
         </DialogContent>
       </Dialog>
     </>

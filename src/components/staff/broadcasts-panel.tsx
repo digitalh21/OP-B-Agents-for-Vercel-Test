@@ -174,6 +174,9 @@ export function BroadcastsPanel() {
   const [templates, setTemplates] = useState<Template[]>([]);
   /** which of the 4 template tabs is open */
   const [tplMode, setTplMode] = useState<TemplateMode>("SINGLE");
+  /** Template handed to the Scheduled & Drip tab via "Use in broadcast". */
+  const [prefillTpl, setPrefillTpl] = useState<Template | null>(null);
+  const [prefillNonce, setPrefillNonce] = useState(0);
   /** "Use in Broadcast" modal state */
   const [useTpl, setUseTpl] = useState<Template | null>(null);
   const [useStart, setUseStart] = useState("");
@@ -524,24 +527,13 @@ export function BroadcastsPanel() {
   /** Templates for the open tab. Anything saved before `mode` existed is SINGLE. */
   const visibleTemplates = templates.filter((t) => (t.mode ?? "SINGLE") === tplMode);
 
-  function openUseModal(t: Template) {
-    const soon = new Date(Date.now() + 30 * 60_000);
-    setUseStart(toLocalInput(soon));
-    setUseExpiry("");
-    // Pre-fill from the template so its Display Format tag and any saved media
-    // carry straight into the popup, then let the Admin change either.
-    setUseMedia({
-      displayFormat: t.displayFormat ?? "TEXT",
-      imageUrl: t.imageUrl ?? "",
-      audioUrl: t.audioUrl ?? "",
-      videoUrl: t.videoUrl ?? "",
-    });
-    setUseTitle(t.title);
-    setUseBody(t.body);
-    // A BANNER template naturally maps to the site-banner display style.
-    setUseType(t.kind === "BANNER" ? "site_banner" : "dismissible_popup");
-    setUseTpl(t);
+  /** "Use in broadcast" → switch to Scheduled & Drip and pre-fill the form. */
+  function useInBroadcast(t: Template) {
+    setPrefillTpl(t);
+    setPrefillNonce((n) => n + 1);
+    setTab("scheduled");
   }
+
 
   function templateSteps(t: Template): TemplateStep[] {
     return Array.isArray(t.steps) ? t.steps : [];
@@ -800,7 +792,7 @@ export function BroadcastsPanel() {
         <div className="rounded-2xl border border-slate-200 bg-white shadow-sm">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 px-4 py-3 sm:px-5">
             <p className="flex items-center gap-2 text-sm font-bold uppercase tracking-wide text-slate-700">
-              <FileText className="h-4 w-4 text-slate-500" /> Broadcast Templates
+              <FileText className="h-4 w-4 text-slate-500" /> BROADCAST TEMPLATES
             </p>
             <Button size="sm" onClick={openTplCreate} className="h-10 gap-1.5 rounded-lg bg-blue-600 px-4 text-sm font-semibold text-white shadow-sm hover:bg-blue-700">
               <Plus className="h-4 w-4" /> New template
@@ -854,8 +846,29 @@ export function BroadcastsPanel() {
                 <p className="mt-1.5 line-clamp-3 flex-1 whitespace-pre-wrap text-[11px] leading-snug text-muted-foreground">{t.body}</p>
                 <p className="mt-1.5 text-[10px] text-muted-foreground">Updated {timeAgo(t.createdAt)}</p>
                 <div className="mt-2.5 flex items-center gap-1.5">
-                  <Button size="sm" className="h-9 flex-1 gap-1.5 rounded-xl bg-blue-700 text-white shadow-sm hover:bg-blue-800" onClick={() => openUseModal(t)}>
-                    <Copy className="h-4 w-4" /> Use in broadcast
+                  <Button size="sm" className="h-9 flex-1 gap-1.5 rounded-xl bg-blue-700 text-white shadow-sm hover:bg-blue-800" onClick={() => useInBroadcast(t)}>
+                    <CalendarClock className="h-4 w-4" /> Use in broadcast
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="h-9 gap-1.5 rounded-xl border-slate-300"
+                    onClick={() =>
+                      setLivePreview({
+                        title: t.title,
+                        body: t.body,
+                        imageUrl: t.imageUrl,
+                        audioUrl: t.audioUrl,
+                        videoUrl: t.videoUrl ?? null,
+                        kind: t.kind,
+                        broadcastType: (t.kind === "BANNER" ? "site_banner" : "dismissible_popup") as never,
+                        requireAcknowledgment: false,
+                        createdAt: t.createdAt,
+                        createdByName: "Template",
+                      })
+                    }
+                  >
+                    <Eye className="h-4 w-4" /> View
                   </Button>
                   <Button size="sm" variant="outline" className="h-9 gap-1.5 rounded-xl border-slate-300" onClick={() => openTplEdit(t)}>
                     <Pencil className="h-4 w-4" /> Edit
@@ -872,7 +885,7 @@ export function BroadcastsPanel() {
           </div>
         </div>
       ) : (
-        <BroadcastScheduler />
+        <BroadcastScheduler prefillTemplate={prefillTpl} prefillNonce={prefillNonce} />
       )}
 
       {/* ---------- Admin Live Preview: the exact agent-facing view, wrapped in Admin chrome ---------- */}
@@ -993,11 +1006,31 @@ export function BroadcastsPanel() {
         title={editId ? "Edit Broadcast" : "New Broadcast"}
         description="Strict lock forces acknowledgement; management lock also opens private comments; dismissible popups include a Close button; site banners persist on every page. All stay active until you disable them."
         footer={
-          <div className="flex gap-2">
-            <Button variant="ghost" className="flex-1" onClick={() => setOpen(false)}>
+          <div className="flex flex-wrap gap-2">
+            <Button variant="ghost" className="min-w-[96px] flex-1" onClick={() => setOpen(false)}>
               Cancel
             </Button>
-            <Button className="flex-1" disabled={busy || form.title.trim().length < 3 || form.body.trim().length < 3} onClick={() => void save()}>
+            <Button
+              variant="outline"
+              className="min-w-[96px] flex-1 gap-1.5"
+              onClick={() =>
+                setLivePreview({
+                  title: form.title || "Broadcast title",
+                  body: form.body || "Broadcast message",
+                  imageUrl: imageUrl,
+                  audioUrl: form.audioUrl || null,
+                  videoUrl: form.videoUrl || null,
+                  kind: form.broadcastType === "site_banner" ? "BANNER" : "POPUP",
+                  broadcastType: form.broadcastType as never,
+                  requireAcknowledgment: form.broadcastType === "strict_lock" || form.broadcastType === "management_lock",
+                  createdAt: new Date().toISOString(),
+                  createdByName: "Management",
+                })
+              }
+            >
+              <Eye className="h-4 w-4" /> View
+            </Button>
+            <Button className="min-w-[140px] flex-1" disabled={busy || form.title.trim().length < 3 || form.body.trim().length < 3} onClick={() => void save()}>
               {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Megaphone className="h-4 w-4" />}
               {editId ? "Save changes" : "Send broadcast"}
             </Button>
@@ -1148,11 +1181,31 @@ export function BroadcastsPanel() {
         title={tplEditId ? "Edit Template" : "New Template"}
         description="Pre-made templates are editable too. Saved templates can be sent from the Broadcasts tab with one tap."
         footer={
-          <div className="flex gap-2">
-            <Button variant="ghost" className="flex-1" onClick={() => setTplOpen(false)}>
+          <div className="flex flex-wrap gap-2">
+            <Button variant="ghost" className="min-w-[96px] flex-1" onClick={() => setTplOpen(false)}>
               Cancel
             </Button>
-            <Button className="flex-1" disabled={busy || tplForm.title.trim().length < 3 || tplForm.body.trim().length < 3} onClick={() => void saveTemplate()}>
+            <Button
+              variant="outline"
+              className="min-w-[96px] flex-1 gap-1.5"
+              onClick={() =>
+                setLivePreview({
+                  title: tplForm.title || "Template title",
+                  body: tplForm.body || "Template message",
+                  imageUrl: tplForm.imageUrl || null,
+                  audioUrl: tplForm.audioUrl || null,
+                  videoUrl: tplForm.videoUrl || null,
+                  kind: tplForm.kind,
+                  broadcastType: (tplForm.kind === "BANNER" ? "site_banner" : "dismissible_popup") as never,
+                  requireAcknowledgment: false,
+                  createdAt: new Date().toISOString(),
+                  createdByName: "Template preview",
+                })
+              }
+            >
+              <Eye className="h-4 w-4" /> View
+            </Button>
+            <Button className="min-w-[140px] flex-1" disabled={busy || tplForm.title.trim().length < 3 || tplForm.body.trim().length < 3} onClick={() => void saveTemplate()}>
               {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <FileText className="h-4 w-4" />}
               {tplEditId ? "Save changes" : "Save template"}
             </Button>
@@ -1252,9 +1305,32 @@ export function BroadcastsPanel() {
                       Step {i + 1}
                       {tplForm.mode === "DRIP" ? ` · Day ${st.dayOffset || 0}` : ""}
                     </p>
-                    <Button size="xs" variant="ghost" className="text-rose-600" onClick={() => setTplSteps((prev) => prev.filter((x) => x.key !== st.key))}>
-                      <Trash2 className="h-3 w-3" /> Remove
-                    </Button>
+                    <div className="flex items-center gap-1">
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        className="h-7 gap-1 rounded-lg border-slate-300 px-2 text-[11px]"
+                        onClick={() =>
+                          setLivePreview({
+                            title: st.title || `Step ${i + 1}`,
+                            body: st.body || tplForm.body || "Broadcast message",
+                            imageUrl: st.media.imageUrl || null,
+                            audioUrl: st.media.audioUrl || null,
+                            videoUrl: st.media.videoUrl || null,
+                            kind: tplForm.kind,
+                            broadcastType: (tplForm.kind === "BANNER" ? "site_banner" : "dismissible_popup") as never,
+                            requireAcknowledgment: false,
+                            createdAt: new Date().toISOString(),
+                            createdByName: "Template preview",
+                          })
+                        }
+                      >
+                        <Eye className="h-3 w-3" /> View
+                      </Button>
+                      <Button size="xs" variant="ghost" className="text-rose-600" onClick={() => setTplSteps((prev) => prev.filter((x) => x.key !== st.key))}>
+                        <Trash2 className="h-3 w-3" /> Remove
+                      </Button>
+                    </div>
                   </div>
                   <div className="grid gap-2 sm:grid-cols-2">
                     <div className="space-y-1">

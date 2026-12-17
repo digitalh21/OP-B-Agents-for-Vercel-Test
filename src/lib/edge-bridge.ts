@@ -13,9 +13,31 @@
 
 const FORWARDED_HEADERS = ["cookie", "content-type", "user-agent", "x-forwarded-for", "x-real-ip"] as const;
 
+/**
+ * Resolves the origin used by Edge handlers to call internal Node routes.
+ * On Vercel / Cloudflare Edge the handlers are separate isolates, so the
+ * incoming public origin is used. On a single self-hosted `next start` server
+ * behind a reverse proxy (or token-gated preview ingress), `request.url` carries
+ * the external Host header, which can fail loopback fetch or be rejected by the
+ * ingress proxy — route directly to local loopback instead.
+ */
+export function internalOrigin(request: Request): string {
+  const explicit = (process.env.INTERNAL_ORIGIN ?? "").trim();
+  if (explicit) return explicit.replace(/\/+$/, "");
+  const incoming = new URL(request.url);
+  if (incoming.hostname === "127.0.0.1" || incoming.hostname === "localhost") {
+    return incoming.origin;
+  }
+  if (!process.env.VERCEL && !process.env.CF_PAGES) {
+    const port = (process.env.PORT ?? "3000").trim() || "3000";
+    return `http://127.0.0.1:${port}`;
+  }
+  return incoming.origin;
+}
+
 /** Forwards the request (method, cookies, body) to a Node route on the same origin. */
 export async function proxyToNode(request: Request, path: string): Promise<Response> {
-  const url = new URL(path, request.url);
+  const url = new URL(path, internalOrigin(request));
   url.search = new URL(request.url).search;
   const headers = new Headers();
   for (const name of FORWARDED_HEADERS) {
@@ -39,7 +61,7 @@ export type BridgeResult<T> = { ok: true; data: T } | { ok: false; status: numbe
 /** Calls one typed operation on the Node bridge. Never throws. */
 export async function bridgeOp<T>(request: Request, op: string, payload?: unknown): Promise<BridgeResult<T>> {
   try {
-    const url = new URL("/api/internal/side-effects", request.url);
+    const url = new URL("/api/internal/side-effects", internalOrigin(request));
     const res = await fetch(url, {
       method: "POST",
       headers: { "content-type": "application/json", cookie: request.headers.get("cookie") ?? "" },
