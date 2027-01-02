@@ -1,0 +1,22 @@
+# Dependencies & build output
+node_modules/
+.next/
+*.tsbuildinfo
+next-env.d.ts
+
+# Local environment & secrets — never commit live credentials
+.env
+.env.local
+.env.*.local
+
+# OS / editor noise
+.DS_Store
+desktop.ini
+.cf-parked-internal/
+
+# Cloudflare / Vercel build artefacts (never commit)
+.vercel/
+.wrangler/
+
+# Cloudflare Workers (OpenNext) build output
+.open-next/

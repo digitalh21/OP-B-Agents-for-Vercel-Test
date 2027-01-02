@@ -1,0 +1,30 @@
+{
+  "name": "Auto Growth Systems — Telecalling CRM & HR Suite",
+  "short_name": "AGS CRM",
+  "description": "Auto Growth Systems — telecalling CRM and HR suite: My Leads, call notes, approvals, payouts, announcements and audit trails.",
+  "id": "/",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "display_override": ["standalone", "minimal-ui"],
+  "orientation": "portrait-primary",
+  "background_color": "#ffffff",
+  "theme_color": "#1d4ed8",
+  "lang": "en",
+  "dir": "ltr",
+  "categories": ["business", "productivity"],
+  "prefer_related_applications": false,
+  "icons": [
+    { "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "/icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "/icons/maskable-192.png", "sizes": "192x192", "type": "image/png", "purpose": "maskable" },
+    { "src": "/icons/maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" },
+    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ],
+  "shortcuts": [
+    { "name": "My Leads", "short_name": "My Leads", "url": "/agent", "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192" }] },
+    { "name": "Lead Management", "short_name": "Leads", "url": "/lead-sheet", "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192" }] },
+    { "name": "Announcement Management", "short_name": "Announce", "url": "/announcements", "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192" }] },
+    { "name": "About & Changelog", "short_name": "About", "url": "/about", "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192" }] }
+  ]
+}

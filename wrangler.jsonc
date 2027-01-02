@@ -1,0 +1,19 @@
+{
+  "$schema": "https://unpkg.com/wrangler/config-schema.json",
+  "name": "op-b-agents-test-recover",
+  "main": "node_modules/@opennextjs/cloudflare/dist/index.js",
+  "compatibility_date": "2025-06-01",
+  "compatibility_flags": ["nodejs_compat", "global_timer_sync_in_workerd"],
+  "vars": {
+    "NEXT_PUBLIC_SUPABASE_URL": "https://puagchegmnzanvbzfzxr.supabase.co"
+  },
+  "hyperdrive": [
+    {
+      "binding": "HYPERDRIVE",
+      "localConnectionString": "postgresql://postgres:postgres@127.0.0.1:5432/app_db"
+    }
+  ],
+  "r2_buckets": [],
+  "observability": { "enabled": true },
+  "assets": { "binding": "ASSETS", "directory": ".open-next/assets" }
+}
